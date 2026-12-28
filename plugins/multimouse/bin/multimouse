@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs the CLI inside MultiMouse.app, installing the app the first time.
+find_app() {
+  for d in "${MULTIMOUSE_APP_DIR:-/Applications}" /Applications "$HOME/Applications"; do
+    [ -x "$d/MultiMouse.app/Contents/Helpers/multimouse" ] && { CLI="$d/MultiMouse.app/Contents/Helpers/multimouse"; return 0; }
+  done
+  return 1
+}
+if ! find_app; then
+  MULTIMOUSE_PLUGIN=1 sh "$(dirname "$0")/../install.sh" || exit 1
+  find_app || exit 1
+fi
+exec "$CLI" "$@"

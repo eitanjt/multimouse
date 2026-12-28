@@ -1,0 +1,12 @@
+{
+  "name": "multimouse",
+  "description": "MultiMouse: extra mouse pointers for agents on macOS",
+  "owner": { "name": "eitanjt" },
+  "plugins": [
+    {
+      "name": "multimouse",
+      "source": "./plugins/multimouse",
+      "description": "Gives Claude its own mouse pointer on your Mac, working in the background while you keep yours"
+    }
+  ]
+}

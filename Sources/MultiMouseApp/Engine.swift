@@ -1,0 +1,777 @@
+import AppKit
+import ScreenCaptureKit
+import Shared
+
+/// One named pointer, tied either to a single window or to the whole screen.
+final class Session {
+    let name: String, color: String
+    let window: Int?                 // nil: screen session
+    let app: String
+    let gate = NSLock()              // one action at a time
+    // Everything below is guarded by Engine.lock.
+    var pos: CGPoint                 // screen points, top-left origin
+    var rel: CGPoint?                // position inside `window`, so the pointer rides along with it
+    var held: (win: Win, button: CGMouseButton, number: Int64)?
+    var scale = 1.0                  // image pixels per point in the latest look; x y are given in those pixels
+    var last = "started", lastTime = now()
+    var task: String?                // what the pointer is for, shown next to it
+    var ended = false
+    var asleep = Sleep.no            // whether the app pauses while covered, as learned from scrolling
+    var wokeAt = -10.0
+    var note: String?                // something to tell the caller about the action that just ran
+    var pageTries = 0                // attempts to make a covered browser list its page controls
+    var live: Ghost?
+    var unsettled: Win?              // left active because one of its menus is open
+    init(name: String, color: String, window: Int?, app: String, pos: CGPoint) {
+        self.name = name; self.color = color; self.window = window; self.app = app; self.pos = pos
+    }
+}
+
+/// Some apps pause while macOS reports their window as fully hidden.
+enum Sleep: Int {
+    case no         // reacts while covered
+    case wakes      // needs a short raise, then keeps up for a while (Chrome)
+    case always     // only reacts while raised
+}
+
+final class Engine {
+    static let palette = ["#FF3B6B", "#2F80FF", "#12B76A", "#FF8A00", "#9B51E0", "#00B8D9", "#F5C400", "#E040FB", "#7CB518", "#FF5C35"]
+    static let idleLimit = 1800.0    // forgotten sessions end by themselves
+    static let maxImageEdge = 1500.0 // larger images get resized by vision models, which would shift coordinates
+
+    static let hiddenPage = "this browser hides its page controls while fully covered, so use x y from the look image"
+
+    private let injector = Injector()
+    private let overlay: Overlay
+    private let lock = NSLock()
+    private var sessions: [String: Session] = [:]
+    private var killed: Set<String> = []
+    private var colors: [String: String]
+    private var pidGates: [pid_t: NSLock] = [:]
+    private var pausedFlag = false
+    private var ghosts: [String: Ghost] = [:], coveredAt: [String: Double] = [:] // main thread only
+    private let colorFile = Paths.support.appendingPathComponent("colors.json")
+    var onChange: () -> Void = {}
+
+    init(overlay: Overlay) {
+        self.overlay = overlay
+        colors = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: colorFile))) ?? [:]
+        let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.follow() }
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    private func locked<T>(_ f: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try f() }
+    var paused: Bool { get { locked { pausedFlag } } set { locked { pausedFlag = newValue } } }
+    var all: [SessionInfo] { locked { sessions.values.sorted { $0.name < $1.name } }.map(info) }
+
+    private func info(_ s: Session) -> SessionInfo {
+        let size = s.window.map { Win.get($0)?.bounds.size ?? .zero } ?? CGDisplayBounds(CGMainDisplayID()).size
+        return locked {
+            var i = SessionInfo(name: s.name, color: s.color, target: s.window.map { "\(s.app), window \($0)" } ?? "screen",
+                        width: size.width, height: size.height, lastAction: s.last, secondsAgo: now() - s.lastTime)
+            i.task = s.task
+            return i
+        }
+    }
+
+    // MARK: requests
+
+    func handle(_ r: Request) -> Response {
+        do { return try run(r) } catch { return Response(ok: false, error: error.localizedDescription) }
+    }
+
+    private func run(_ r: Request) throws -> Response {
+        var res = Response()
+        switch r.cmd {
+        case "windows":
+            res.windows = windows(app: r.app).map(\.info); return res
+        case "status":
+            res.accessibility = AXIsProcessTrusted(); res.screenRecording = Permissions.screenRecording
+            return res
+        case "ask": // setup: show the system prompt and open the matching settings pane
+            DispatchQueue.main.async { r.text == "accessibility" ? Permissions.askAccessibility() : Permissions.askScreenRecording() }
+            return res
+        case "restart":
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { Permissions.restart() }
+            return res
+        case "sessions": res.sessions = all; return res
+        case "start": res.session = try start(r); return res
+        case "end": try end(find(r.name)); return res
+        default: break
+        }
+        let s = try find(r.name)
+        if r.cmd == "task" {
+            let t = Self.clean(r.task)
+            locked { s.task = t }
+            DispatchQueue.main.async { self.overlay.setTask(s.name, t); self.onChange() }
+            return res
+        }
+        guard !paused else { throw Failure("paused by the user from the MultiMouse menu") }
+        guard AXIsProcessTrusted() else {
+            throw Failure("MultiMouse needs Accessibility permission: System Settings > Privacy & Security > Accessibility")
+        }
+        guard injector.available else { throw Failure("this macOS version does not support window-targeted events") }
+        s.gate.lock(); defer { s.gate.unlock() }
+        try alive(s)
+        locked { s.last = Self.describe(r); s.lastTime = now() }
+        defer { locked { s.lastTime = now() } }
+        if r.cmd == "look" { return try look(s, r) }
+        locked { s.note = nil }
+        try act(s, r)
+        res.note = locked { s.note }
+        return res
+    }
+
+    /// One short line, whatever was sent.
+    private static func clean(_ t: String?) -> String? {
+        let words = (t ?? "").components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        return words.isEmpty ? nil : words.count > 48 ? words.prefix(47) + "…" : words
+    }
+
+    private static func describe(_ r: Request) -> String {
+        switch r.cmd {
+        case "click": return r.button == "right" ? "right click" : (r.count ?? 1) > 1 ? "double click" : "click"
+        case "key": return "key " + ((r.mods ?? []) + [r.text ?? ""]).joined(separator: "+")
+        default: return r.cmd
+        }
+    }
+
+    private func find(_ name: String?) throws -> Session {
+        guard let name else { throw Failure("missing session name") }
+        return try locked {
+            if let s = sessions[name] { return s }
+            if killed.contains(name) { throw Failure("the user ended session '\(name)'; ask them before starting it again") }
+            throw Failure("no session '\(name)'; run: multimouse start \(name) --app <app> | --window <id> | --screen")
+        }
+    }
+    private func alive(_ s: Session) throws { if locked({ s.ended }) { throw Failure("session '\(s.name)' was ended") } }
+
+    private func windows(app: String?) -> [Win] {
+        let front = Win.list(onscreenOnly: true)
+        let rest = Win.list(onscreenOnly: false).filter { w in !front.contains { $0.id == w.id } }
+        return (front + rest).filter {
+            $0.isUsable && !$0.isMenu && $0.bounds.width > 40 && $0.bounds.height > 40 && ($0.onscreen || !$0.title.isEmpty)
+                && (app == nil || $0.app.localizedCaseInsensitiveContains(app!))
+        }
+    }
+
+    private func start(_ r: Request) throws -> SessionInfo {
+        let name = (r.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 32 else { throw Failure("a name of 1 to 32 characters is required") }
+        if let c = r.color, NSColor(hex: c) == nil { throw Failure("color must look like #FF3B6B") }
+        var win: Win?
+        if let id = r.window {
+            win = Win.get(id)
+            guard let w = win, w.pid != getpid() else { throw Failure("no window \(id); see: multimouse windows") }
+        } else if let app = r.app {
+            win = windows(app: app).first
+            if win == nil { throw Failure("no window of an app called '\(app)'; see: multimouse windows") }
+        } else if r.screen != true { throw Failure("choose --app <app>, --window <id> or --screen") }
+
+        if let old = locked({ sessions[name] }) { end(old) }
+        let box = win?.bounds ?? CGDisplayBounds(CGMainDisplayID())
+        let s: Session = locked {
+            killed.remove(name)
+            let inUse = Set(sessions.values.map(\.color))
+            let saved = colors[name].flatMap { inUse.contains($0) ? nil : $0 }
+            let color = r.color ?? saved ?? Self.palette.first { !inUse.contains($0) && !colors.values.contains($0) }
+                ?? Self.palette.first { !inUse.contains($0) } ?? Self.palette[sessions.count % Self.palette.count]
+            colors[name] = color
+            try? JSONEncoder().encode(colors).write(to: colorFile)
+            let s = Session(name: name, color: color, window: win?.id, app: win?.app ?? "", pos: CGPoint(x: box.midX, y: box.midY))
+            s.task = Self.clean(r.task)
+            if win != nil { s.rel = CGPoint(x: box.width / 2, y: box.height / 2) }
+            sessions[name] = s
+            return s
+        }
+        DispatchQueue.main.async { self.overlay.add(name, color: NSColor(hex: s.color)!, task: s.task, at: s.pos); self.onChange() }
+        return info(s)
+    }
+
+    /// Ends a session from the menu; the name is remembered so its owner is told why.
+    func kill(_ name: String) {
+        guard let s = locked({ () -> Session? in killed.insert(name); return sessions[name] }) else { return }
+        DispatchQueue.global().async { self.end(s) }
+    }
+    private func end(_ s: Session) {
+        locked { s.ended = true }        // stops a long action early
+        s.gate.lock(); defer { s.gate.unlock() }
+        settle(s)
+        let held = locked { () -> (Win, CGMouseButton, Int64)? in
+            defer { s.held = nil }
+            if sessions[s.name] === s { sessions[s.name] = nil }
+            return s.held
+        }
+        if let (w, b, n) = held {
+            let p = locked { s.pos }
+            injector.mouse(.up, w, CGPoint(x: p.x - w.bounds.minX, y: p.y - w.bounds.minY), button: b, number: n)
+        }
+        DispatchQueue.main.async {
+            if self.locked({ self.sessions[s.name] }) == nil { self.overlay.remove(s.name) }
+            self.onChange()
+        }
+    }
+
+    // MARK: seeing
+
+    private func own(_ s: Session) throws -> Win? {
+        guard let id = s.window else { return nil }
+        guard let w = Win.get(id) else { throw Failure("window \(id) was closed; start a new session") }
+        return w
+    }
+    private func menus(_ pid: pid_t) -> [Win] { Win.list(onscreenOnly: true).filter { $0.isMenu && $0.pid == pid } }
+
+    private func scan(_ s: Session, text: Bool) throws -> [AX.Found] {
+        if let w = try own(s) { return AX.scan(w, text: text) }
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              let w = Win.list(onscreenOnly: true).first(where: { $0.pid == pid && $0.isUsable }) else { return [] }
+        return AX.scan(w, text: text)
+    }
+
+    private func look(_ s: Session, _ r: Request) throws -> Response {
+        var res = Response()
+        usleep(150_000) // let the last action show
+        let w = try own(s)
+        if let w { try refresh(s, w) }
+        let box = w?.bounds ?? CGDisplayBounds(CGMainDisplayID())
+        if r.textOnly != true {
+            guard let path = r.path else { throw Failure("look needs an output path") }
+            guard CGPreflightScreenCaptureAccess() else {
+                throw Failure("MultiMouse needs Screen Recording permission: System Settings > Privacy & Security > Screen Recording")
+            }
+            let scale = min(1, Self.maxImageEdge / max(box.width, box.height))
+            let img: CGImage
+            if let w { let m = menus(w.pid); img = try Capture.retrying { try await Capture.window(w, menus: m, scale: scale) } }
+            else { img = try Capture.retrying { try await Capture.screen(scale: scale) } }
+            try Capture.save(img, path)
+            locked { s.scale = scale }
+            res.path = path; res.width = img.width; res.height = img.height
+        }
+        let k = locked { s.scale }
+        res.elements = try scan(s, text: r.textOnly == true).filter { box.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }.map {
+            Element(role: $0.role, label: String($0.label.prefix(100)), x: (($0.frame.midX - box.minX) * k).rounded(), y: (($0.frame.midY - box.minY) * k).rounded())
+        }
+        if let w, AX.hidesPage(w) {
+            res.note = Self.hiddenPage
+        }
+        return res
+    }
+
+    /// Screen point of the control with this label.
+    private func locate(_ s: Session, _ label: String) throws -> CGPoint {
+        let q = label.lowercased()
+        if let w = try own(s) { try refresh(s, w) }
+        var hits: [AX.Found] = []
+        // Web content builds its tree on first request, and pages take a moment to react, so look a few times.
+        for attempt in 0..<4 where hits.isEmpty {
+            if attempt > 0 { usleep(300_000); try alive(s) }
+            let all = try scan(s, text: false)
+            for test in [{ (l: String) in l == q }, { $0.hasPrefix(q) }, { $0.contains(q) }] where hits.isEmpty {
+                hits = all.filter { test($0.label.lowercased()) }
+            }
+        }
+        if hits.isEmpty, let w = try own(s), AX.hidesPage(w) { throw Failure("nothing labelled '\(label)'; " + Self.hiddenPage) }
+        guard let hit = hits.first else { throw Failure("nothing labelled '\(label)'; run look to see what is there") }
+        let box = try own(s)?.bounds ?? CGDisplayBounds(CGMainDisplayID()), k = locked { s.scale }
+        guard hits.count == 1 else {
+            throw Failure("'\(label)' matches \(hits.count) controls, use x y: " + hits.prefix(8).map {
+                "\($0.role) \"\($0.label.prefix(40))\" \(Int(($0.frame.midX - box.minX) * k)) \(Int(($0.frame.midY - box.minY) * k))" }.joined(separator: "; "))
+        }
+        var f = hit.frame
+        if !box.contains(CGPoint(x: f.midX, y: f.midY)) {
+            AXUIElementPerformAction(hit.ref, "AXScrollToVisible" as CFString)
+            usleep(300_000)
+            var p = CGPoint.zero
+            if let v = AX.get(hit.ref, kAXPositionAttribute), CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgPoint, &p); f.origin = p }
+            guard box.contains(CGPoint(x: f.midX, y: f.midY)) else { throw Failure("'\(label)' is scrolled out of view") }
+        }
+        return CGPoint(x: f.midX, y: f.midY)
+    }
+
+    // MARK: acting
+
+    /// The window an action goes to. A window session only ever reaches its own window (or its app's open menus),
+    /// so whatever is on top of it is irrelevant. A screen session gets the topmost window, like a real cursor.
+    private func target(_ s: Session, _ g: CGPoint) throws -> Win {
+        guard let w = try own(s) else {
+            guard let t = Win.at(g) else { throw Failure("no window at that point") }
+            return t
+        }
+        if let m = menus(w.pid).first(where: { $0.bounds.contains(g) }) { return m }
+        guard w.bounds.contains(g) else {
+            let k = locked { s.scale }
+            throw Failure("that point is outside the window, which is \(Int(w.bounds.width * k))x\(Int(w.bounds.height * k))")
+        }
+        return w
+    }
+
+    /// Glides the pointer to a screen point, sending hover or drag events to `w` along the way.
+    private func glide(_ s: Session, _ w: Win?, _ to: CGPoint, duration: Double?, flags: CGEventFlags = []) {
+        let (from, held) = locked { (s.pos, s.held) }
+        let dist = Double(hypot(to.x - from.x, to.y - from.y))
+        let d = dist < 1 ? 0 : max(0, min(10, duration ?? min(0.35, 0.08 + dist / 4000)))
+        let m = Motion(from: from, to: to, start: now(), duration: d, bow: held == nil ? 0.06 : 0)
+        DispatchQueue.main.async { self.overlay.move(s.name, m) }
+        var last = from
+        func send(_ g: CGPoint) {
+            defer { last = g }
+            guard let w, held != nil || w.bounds.contains(g) else { return }
+            injector.mouse(held == nil ? .move : .drag, w, CGPoint(x: g.x - w.bounds.minX, y: g.y - w.bounds.minY),
+                           button: held?.button ?? .left, flags: flags, number: held?.number ?? 0,
+                           delta: CGPoint(x: g.x - last.x, y: g.y - last.y))
+        }
+        while now() < m.end, !locked({ s.ended }) { usleep(12000); send(m.at(now())) }
+        send(to)
+        let own = s.window.flatMap(Win.get)
+        locked { s.pos = to; s.rel = own.map { CGPoint(x: to.x - $0.bounds.minX, y: to.y - $0.bounds.minY) } }
+    }
+
+    /// Runs a gesture with `w` believing it has focus, then puts everything back.
+    /// Pointers in the same app take turns, so their presses and keys never mix.
+    private func focused<T>(_ s: Session, _ w: Win, _ f: () throws -> T) throws -> T {
+        let g: NSLock = locked { if let g = pidGates[w.pid] { return g }; let g = NSLock(); pidGates[w.pid] = g; return g }
+        g.lock(); defer { g.unlock() }
+        // An open menu blocks its whole app. If it is not ours, wait for it rather than lose the input.
+        if s.window != nil, !w.isMenu, locked({ s.unsettled }) == nil {
+            let limit = now() + 5
+            while !menus(w.pid).isEmpty {
+                guard now() < limit else { throw Failure("\(w.app) has a menu open that this session did not open") }
+                g.unlock(); usleep(100_000); g.lock()
+                try alive(s)
+            }
+        }
+        if w.isMenu || !menus(w.pid).isEmpty { // refocusing would close the menu
+            defer { usleep(150_000); settle(s) }
+            return try f()
+        }
+
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let user = front.flatMap(AX.focusedWindow), userID = user.flatMap(AX.id)
+        if s.window == nil {
+            if front != w.pid || userID != w.id {
+                if let ax = AX.window(w.pid, w.id) {
+                    AXUIElementPerformAction(ax, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(ax, kAXMainAttribute as CFString, kCFBooleanTrue)
+                }
+                let app = NSRunningApplication(processIdentifier: w.pid)
+                app?.activate()
+                let limit = now() + 0.6
+                while now() < limit, NSWorkspace.shared.frontmostApplication?.processIdentifier != w.pid { usleep(20000) }
+            }
+            return try f()
+        }
+        if front == w.pid && userID == w.id { return try f() }  // the user is in this very window
+
+        if front != w.pid { injector.setActive(true, w) }
+        // A click outside the window gives it key focus; otherwise the real click would be spent on that.
+        // Well outside, because two of these near an edge or corner count as a double-click and resize the window.
+        let n = injector.nextEventNumber(), off = CGPoint(x: -300, y: -300)
+        injector.mouse(.down, w, off, number: n); injector.mouse(.up, w, off, number: n)
+        usleep(30000)
+        locked { s.unsettled = w }
+        defer {
+            usleep(30000)
+            if !menus(w.pid).isEmpty { usleep(300_000) } // a menu ignores clicks right after it opens
+            if front == w.pid, let user, menus(w.pid).isEmpty { // the user is in another window of this app: hand the keyboard back
+                locked { s.unsettled = nil }
+                AXUIElementPerformAction(user, kAXRaiseAction as CFString)
+                AXUIElementSetAttributeValue(user, kAXMainAttribute as CFString, kCFBooleanTrue)
+            } else { settle(s) }
+        }
+        return try f()
+    }
+
+    /// Undoes `focused` once no menu is open: the app goes back to inactive and the user's own window back on top,
+    /// because apps raise a window when it is clicked.
+    private func settle(_ s: Session) {
+        guard let w = locked({ s.unsettled }), menus(w.pid).isEmpty else { return }
+        locked { s.unsettled = nil }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if front != w.pid { injector.setActive(false, w) }
+        guard let front, let user = AX.focusedWindow(front), let userID = AX.id(user), userID != w.id else { return }
+        let order = Win.list(onscreenOnly: true).map(\.id)
+        if let a = order.firstIndex(of: w.id), let b = order.firstIndex(of: userID), a < b {
+            AXUIElementPerformAction(user, kAXRaiseAction as CFString)
+        }
+    }
+
+    // MARK: windows that pause while covered
+
+    private func fullyCovered(_ w: Win) -> Bool {
+        let front = Win.list(onscreenOnly: true)
+        guard let i = front.firstIndex(where: { $0.id == w.id }) else { return false }
+        let over = front[..<i].filter { $0.isUsable && $0.alpha >= 1 }.map(\.bounds)
+        for a in 0...20 {
+            for b in 0...20 {
+                let p = CGPoint(x: w.bounds.minX + 1 + (w.bounds.width - 2) * CGFloat(a) / 20, y: w.bounds.minY + 1 + (w.bounds.height - 2) * CGFloat(b) / 20)
+                if !over.contains(where: { $0.contains(p) }) { return false }
+            }
+        }
+        return true
+    }
+
+    /// Brings a covered window up for an instant so its app starts drawing again, running `f` meanwhile.
+    private func raised(_ s: Session, _ w: Win, _ f: () -> Void = {}) throws {
+        // Two of these in quick succession would be a double-click on the corner, which resizes the window.
+        let wait = 1 - (now() - locked { s.wokeAt })
+        if wait > 0 { usleep(UInt32(wait * 1e6)) }
+        try focused(s, w) {
+            // The exact corner is outside the rounded window shape: it raises the window but touches nothing in it.
+            let n = injector.nextEventNumber()
+            injector.mouse(.down, w, .zero, number: n); usleep(10000); injector.mouse(.up, w, .zero, number: n)
+            locked { s.wokeAt = now() }
+            usleep(60000)
+            f()
+        }
+    }
+
+    /// Waits for the live view's content to differ from `old`.
+    private func changed(_ g: Ghost, from old: Int?, within limit: Double) -> Bool {
+        let end = now() + limit
+        repeat { usleep(30000); if g.fingerprint != old { return true } } while now() < end
+        return false
+    }
+
+    /// Scrolls a covered window and makes sure it happened, waking the app only if it does not react.
+    private func scrollCovered(_ s: Session, _ w: Win, _ send: @escaping () -> Void) throws {
+        // The live view starts when a window gets covered; give it a moment.
+        let limit = now() + 1.5
+        var live = locked { s.live }
+        while live?.fingerprint == nil, now() < limit { usleep(50000); live = locked { s.live } }
+        guard let g = live, let before = g.fingerprint else { send(); return try raised(s, w) }
+
+        let known = locked { s.asleep }
+        func learned(_ v: Sleep) { locked { s.asleep = v } }
+        if known != .always {
+            send()
+            if changed(g, from: before, within: 0.35) { return }
+            try raised(s, w)                // it may have queued the scroll
+            if changed(g, from: before, within: 0.7) { learned(.wakes); return }
+        }
+        // Dropped rather than queued, or already at the end of the page.
+        try raised(s, w) { send(); usleep(150_000) }
+        if changed(g, from: before, within: 0.4) { learned(.always) }
+    }
+
+    /// Scrolls in one particular way and reports whether the window's picture changed.
+    private func scroll(_ s: Session, _ w: Win, _ g: CGPoint, dx: Double, dy: Double, method: String, duration: Double?, wheel: @escaping () -> Void) throws {
+        typealias Gray = (w: Int, h: Int, px: [UInt8])
+        func picture() -> Gray? {
+            guard CGPreflightScreenCaptureAccess(), let img = try? Capture.wait({ try await Capture.window(w, menus: [], scale: 1) }) else { return nil }
+            let cw = Int(w.bounds.width), ch = Int(w.bounds.height)
+            var px = [UInt8](repeating: 0, count: cw * ch)
+            guard let c = CGContext(data: &px, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: cw, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return nil }
+            c.draw(img, in: CGRect(x: 0, y: 0, width: cw, height: ch))
+            return withExtendedLifetime(c) { (cw, ch, px) }
+        }
+        /// How far the content travelled, in points. The median ignores parts that change by themselves, such as videos.
+        func travel(_ a: Gray, _ b: Gray) -> String {
+            guard a.w == b.w, a.h == b.h else { return "window changed size" }
+            let sideways = abs(dx) > abs(dy), py = Int(g.y - w.bounds.minY)
+            let ys = sideways ? Array(stride(from: max(0, py - 14), to: min(a.h, py + 14), by: 2)) : Array(stride(from: a.h / 4, to: a.h * 17 / 20, by: 5))
+            let xs = Array(stride(from: 12, to: a.w - 12, by: sideways ? 2 : 7))
+            func median(_ d: Int) -> Int {
+                var v: [Int] = []
+                for y in ys { for x in xs {
+                    let (x2, y2) = sideways ? (x + d, y) : (x, y + d)
+                    if sideways ? (x2 < 12 || x2 >= a.w - 12) : (y2 < a.h / 4 || y2 >= a.h * 17 / 20) { continue }
+                    v.append(abs(Int(a.px[y * a.w + x]) - Int(b.px[y2 * a.w + x2])))
+                } }
+                guard v.count > 150 else { return 255 }
+                v.sort(); return v[v.count * 6 / 10]
+            }
+            let still = median(0)
+            if still <= 4 { return "did not move" }
+            let reach = (sideways ? a.w : a.h) / 2
+            let best = (-reach...reach).map { ($0, median($0)) }.min { $0.1 < $1.1 }!
+            return best.0 != 0 && best.1 * 2 < still ? "content moved \(best.0) points" : "picture changed, distance unclear"
+        }
+        let before = picture()
+        switch method {
+        case "wheel": wheel()
+        case "focus": try focused(s, w) { usleep(80000); wheel(); usleep(100_000) }
+        case "trackpad", "flick", "trackpad-focus", "flick-focus":
+            let flick = method.hasPrefix("flick"), length = hypot(dx, dy)
+            let time = min(10, max(0.05, duration ?? (flick ? 0.1 : length / 300)))
+            let go = { self.injector.trackpad(w, CGPoint(x: g.x - w.bounds.minX, y: g.y - w.bounds.minY), dx: -dx, dy: -dy, duration: time, flick: flick, flags: []) }
+            if method.hasSuffix("focus") { try focused(s, w) { usleep(80000); go(); usleep(100_000) } } else { go() }
+        case "raise": try raised(s, w) { wheel(); usleep(150_000) }
+        case "park":
+            let here = CGPoint(x: g.x - w.bounds.minX, y: g.y - w.bounds.minY)
+            let mine = NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid
+            if !mine { injector.setActive(true, w) }
+            injector.park(w, here)
+            injector.trackpad(w, here, dx: -dx, dy: -dy, duration: min(10, max(0.05, duration ?? hypot(dx, dy) / 600)), flick: false, flags: [])
+            usleep(100_000)
+            if !mine { injector.setActive(false, w) }
+        case "front":
+            try inFront(w) { injector.trackpad(w, CGPoint(x: g.x - w.bounds.minX, y: g.y - w.bounds.minY), dx: -dx, dy: -dy,
+                                               duration: min(10, max(0.05, duration ?? hypot(dx, dy) / 600)), flick: false, flags: []); usleep(80000) }
+        case "front-drag":
+            let from = CGPoint(x: g.x - w.bounds.minX + dx / 2, y: g.y - w.bounds.minY + dy / 2)
+            try inFront(w) {
+                let n = injector.nextEventNumber(), steps = 25, step = CGPoint(x: -dx / Double(steps), y: -dy / Double(steps))
+                injector.mouse(.move, w, from); usleep(30000)
+                injector.mouse(.down, w, from, number: n)
+                var p = from
+                for _ in 0..<steps { usleep(UInt32((duration ?? 0.3) / Double(steps) * 1e6)); p.x += step.x; p.y += step.y; injector.mouse(.drag, w, p, number: n, delta: step) }
+                injector.mouse(.up, w, p, number: n); usleep(80000)
+            }
+        case "swipe":
+            // A finger moves against the scroll direction. Stay inside the window.
+            let box = w.bounds.insetBy(dx: 20, dy: 80)
+            let a = CGPoint(x: min(max(g.x + dx / 2, box.minX), box.maxX), y: min(max(g.y + dy / 2, box.minY), box.maxY))
+            let b = CGPoint(x: min(max(g.x - dx / 2, box.minX), box.maxX), y: min(max(g.y - dy / 2, box.minY), box.maxY))
+            glide(s, w, a, duration: nil)
+            try focused(s, w) {
+                let n = injector.nextEventNumber()
+                injector.mouse(.down, w, CGPoint(x: a.x - w.bounds.minX, y: a.y - w.bounds.minY), number: n)
+                locked { s.held = (w, .left, n) }
+                glide(s, w, b, duration: duration ?? 0.25)
+                injector.mouse(.up, w, CGPoint(x: b.x - w.bounds.minX, y: b.y - w.bounds.minY), number: n)
+                locked { s.held = nil }
+            }
+        case "keys":
+            let key = abs(dy) >= abs(dx) ? (dy > 0 ? "pagedown" : "pageup") : (dx > 0 ? "right" : "left")
+            try focused(s, w) { injector.key(Keys.codes[key]!, text: nil, w, flags: .maskSecondaryFn) }
+        default: throw Failure("method must be park, front, front-drag, trackpad, flick, trackpad-focus, flick-focus, wheel, focus, raise, swipe or keys")
+        }
+        usleep(500_000)
+        let after = picture()
+        var text = "could not check whether it moved"
+        if let before, let after { text = travel(before, after) }
+        locked { s.note = "\(method): \(text)" }
+    }
+
+    /// Really brings a window to the front for as long as `f` runs, then gives the user's window back. The cursor stays put.
+    private func inFront(_ w: Win, _ f: () -> Void) throws {
+        func front() -> pid_t? { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+        func bring(_ pid: pid_t, _ win: AXUIElement?) -> Bool {
+            if let win { AXUIElementPerformAction(win, kAXRaiseAction as CFString); AXUIElementSetAttributeValue(win, kAXMainAttribute as CFString, kCFBooleanTrue) }
+            AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            let limit = now() + 0.6
+            while now() < limit { if front() == pid { return true }; usleep(10000) }
+            return false
+        }
+        // Never take the keyboard away in the middle of a word.
+        let limit = now() + 8
+        while CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 1 {
+            guard now() < limit else { throw Failure("the user is typing; try again later") }
+            usleep(100_000)
+        }
+        let user = front(), window = user.flatMap(AX.focusedWindow)
+        guard user != w.pid else { return f() }
+        defer { if let user { _ = bring(user, window) } }
+        guard bring(w.pid, AX.window(w.pid, w.id)) else { throw Failure("could not bring \(w.app) to the front") }
+        usleep(120_000)
+        f()
+    }
+
+    /// Makes sure what `look` sees is current.
+    private func refresh(_ s: Session, _ w: Win) throws {
+        guard fullyCovered(w) else { return }
+        AX.prepare(w.pid)
+        let hidden = AX.hidesPage(w) && locked { s.pageTries < 3 }
+        if hidden {
+            locked { s.pageTries += 1 }
+            try raised(s, w)
+            let limit = now() + 1
+            while now() < limit { usleep(100_000); if !AX.hidesPage(w) { locked { s.pageTries = 0 }; return } }
+        } else if locked({ s.asleep }) != .no, now() - locked({ s.wokeAt }) > 1.5 {
+            try raised(s, w)
+            usleep(150_000)
+        }
+    }
+
+    private func act(_ s: Session, _ r: Request) throws {
+        let flags = try Keys.flags(r.mods ?? [])
+        let button: CGMouseButton
+        switch r.button ?? "left" {
+        case "left": button = .left
+        case "right": button = .right
+        case "middle": button = .center
+        default: throw Failure("button must be left, right or middle")
+        }
+        if (r.x == nil) != (r.y == nil) { throw Failure("give both x and y") }
+        for v in [r.x, r.y, r.x2, r.y2, r.dx, r.dy].compactMap({ $0 }) where !(abs(v) < 100_000) { throw Failure("number out of range") }
+
+        let origin = try own(s)?.bounds.origin ?? .zero
+        let (k, pos, held) = locked { (s.scale, s.pos, s.held) }
+        func global(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: origin.x + x / k, y: origin.y + y / k) }
+        func local(_ g: CGPoint, _ w: Win) -> CGPoint { CGPoint(x: g.x - w.bounds.minX, y: g.y - w.bounds.minY) }
+        var g = pos
+        if let x = r.x, let y = r.y { g = global(x, y) }
+        else if let label = r.text, ["move", "click", "down"].contains(r.cmd) { g = try locate(s, label) }
+
+        switch r.cmd {
+        case "move":
+            let w = try held?.win ?? (s.window == nil ? Win.at(g) : target(s, g))
+            glide(s, w, g, duration: r.duration, flags: flags)
+        case "click":
+            let w = try target(s, g)
+            glide(s, w, g, duration: r.duration, flags: flags)
+            try focused(s, w) {
+                for i in 1...max(1, min(3, r.count ?? 1)) {
+                    let n = injector.nextEventNumber()
+                    injector.mouse(.down, w, local(g, w), button: button, count: i, flags: flags, number: n)
+                    DispatchQueue.main.async { self.overlay.press(s.name, at: g, right: button == .right, count: i) }
+                    usleep(30000)
+                    injector.mouse(.up, w, local(g, w), button: button, count: i, flags: flags, number: n)
+                    usleep(30000)
+                }
+            }
+        case "down", "drag":
+            guard held == nil else { throw Failure("a button is already down") }
+            if r.cmd == "drag", r.x2 == nil || r.y2 == nil { throw Failure("drag needs x1 y1 x2 y2") }
+            let w = try target(s, g), n = injector.nextEventNumber()
+            glide(s, w, g, duration: nil, flags: flags)
+            try focused(s, w) {
+                injector.mouse(.down, w, local(g, w), button: button, flags: flags, number: n)
+                DispatchQueue.main.async { self.overlay.press(s.name, at: g, right: button == .right, count: 1) }
+                locked { s.held = (w, button, n) }
+                guard r.cmd == "drag" else { return }
+                usleep(60000)
+                let to = global(r.x2!, r.y2!)
+                glide(s, w, to, duration: r.duration ?? 0.4, flags: flags)
+                usleep(40000)
+                injector.mouse(.up, w, local(to, w), button: button, flags: flags, number: n)
+                locked { s.held = nil }
+            }
+        case "up":
+            guard let h = held else { throw Failure("no button is down") }
+            if r.x != nil { glide(s, h.win, g, duration: r.duration, flags: flags) }
+            injector.mouse(.up, h.win, local(g, h.win), button: h.button, flags: flags, number: h.number)
+            locked { s.held = nil }
+        case "scroll":
+            let w = try target(s, g)
+            glide(s, w, g, duration: nil, flags: flags)
+            let x = (r.dx ?? 0) / k, y = (r.dy ?? 0) / k
+            let steps = max(1, min(60, Int(max(abs(x), abs(y)) / 20)))
+            let pause = UInt32(min(10, max(0, r.duration ?? Double(steps) * 0.01)) / Double(steps) * 1e6) // --duration is the length of the gesture
+            func send() {
+                var (x, y) = (x, y)
+                for i in 0..<steps {
+                    let sx = (x / Double(steps - i)).rounded(), sy = (y / Double(steps - i)).rounded()
+                    x -= sx; y -= sy
+                    injector.scroll(w, local(g, w), dx: Int32(-sx), dy: Int32(-sy), phase: i == 0 ? .began : .changed, flags: flags)
+                    usleep(pause)
+                }
+                injector.scroll(w, local(g, w), dx: 0, dy: 0, phase: .ended, flags: flags)
+            }
+            // iPhone Mirroring only scrolls where the phone's own pointer is.
+            let phone = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier == "com.apple.ScreenContinuity"
+            if let method = r.method ?? (phone ? "park" : nil) { try scroll(s, w, g, dx: x, dy: y, method: method, duration: r.duration, wheel: send) }
+            else if s.window != nil, !w.isMenu, fullyCovered(w) { try scrollCovered(s, w, send) } else { send() }
+        case "type", "key":
+            // Keys go to the session's window; in a screen session, to whatever the user would be typing into.
+            let w: Win
+            if let o = try own(s) { w = o } else {
+                guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                      let f = AX.focusedWindow(pid).flatMap(AX.id).flatMap(Win.get) else { throw Failure("no focused window to type into; click one first") }
+                w = f
+            }
+            if r.cmd == "key" {
+                let name = (r.text ?? "").lowercased()
+                guard let code = Keys.codes[name] else { throw Failure("unknown key '\(name)'") }
+                try focused(s, w) { injector.key(code, text: nil, w, flags: flags) }
+                return
+            }
+            try focused(s, w) {
+                for ch in r.text ?? "" {
+                    try alive(s)
+                    switch ch {
+                    case "\n", "\r", "\r\n": injector.key(36, text: "\r", w, flags: [])
+                    case "\t": injector.key(48, text: "\t", w, flags: [])
+                    default: injector.key(0, text: String(ch), w, flags: [])
+                    }
+                }
+            }
+        default: throw Failure("unknown command '\(r.cmd)'")
+        }
+    }
+
+    // MARK: following windows (main thread)
+
+    /// Moves each pointer with its window, hides it when the window is on another Space,
+    /// and shows a see-through copy of the window while a session works underneath something else.
+    private func follow() {
+        let ss = locked { Array(sessions.values) }
+        guard !ss.isEmpty || !ghosts.isEmpty else { return }
+        let front = Win.list(onscreenOnly: true)
+        for s in ss {
+            let (rel, pos, last) = locked { (s.rel, s.pos, s.lastTime) }
+            if now() - last > Self.idleLimit { DispatchQueue.global().async { self.end(s) }; continue }
+            guard let id = s.window, let rel else { continue }
+            if locked({ s.unsettled }) != nil, now() - last > 0.5 { // the menu may have been dismissed some other way
+                DispatchQueue.global().async { if s.gate.try() { self.settle(s); s.gate.unlock() } }
+            }
+            guard let i = front.firstIndex(where: { $0.id == id }) else {
+                overlay.setOpacity(s.name, 0); dropGhost(s.name); continue
+            }
+            let w = front[i]
+            overlay.setOpacity(s.name, 1)
+            if s.gate.try() {
+                let g = CGPoint(x: w.bounds.minX + rel.x, y: w.bounds.minY + rel.y)
+                if hypot(g.x - pos.x, g.y - pos.y) > 0.5 {
+                    locked { s.pos = g }
+                    overlay.move(s.name, Motion(from: pos, to: g, start: now(), duration: 0.15, bow: 0))
+                }
+                s.gate.unlock()
+            }
+            // Always see-through while anything is on top. The short delay hides the brief raise during a click.
+            let area = w.bounds.width * w.bounds.height
+            if front[..<i].contains(where: {
+                guard $0.isUsable, !$0.isMenu else { return false }
+                let o = $0.bounds.intersection(w.bounds)
+                return !o.isNull && o.width * o.height > area * 0.02
+            }) { coveredAt[s.name] = now() }
+            guard now() - (coveredAt[s.name] ?? -1) < 0.7, CGPreflightScreenCaptureAccess() else { dropGhost(s.name); locked { s.live = nil }; continue }
+            if let g = ghosts[s.name], g.window != id || g.size != w.bounds.size || g.failed { g.stop(); ghosts[s.name] = nil }
+            if ghosts[s.name] == nil {
+                let name = s.name
+                let g = Ghost(w) { [weak self] in self?.overlay.setGhost(name, image: $0) }
+                ghosts[name] = g
+                locked { s.live = g }
+            }
+            overlay.showGhost(s.name, at: w.bounds)
+        }
+        for name in ghosts.keys where !ss.contains(where: { $0.name == name }) { dropGhost(name) }
+    }
+
+    private func dropGhost(_ name: String) {
+        ghosts.removeValue(forKey: name)?.stop()
+        overlay.showGhost(name, at: nil)
+    }
+}
+
+enum Permissions {
+    /// macOS answers this once per process, so ask a fresh copy of ourselves.
+    static var screenRecording: Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        guard let exe = Bundle.main.executableURL else { return false }
+        let p = Process(); p.executableURL = exe; p.arguments = ["--check-screen-recording"]
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+    static func askAccessibility() {
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        openPane("Privacy_Accessibility")
+    }
+    static func askScreenRecording() { CGRequestScreenCaptureAccess(); openPane("Privacy_ScreenCapture") }
+    static func openPane(_ p: String) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) }
+    static func restart() {
+        let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 0.7; exec /usr/bin/open -g \"$0\"", Bundle.main.bundlePath]
+        try? p.run()
+        exit(0)
+    }
+}
+
+extension NSColor {
+    convenience init?(hex: String) {
+        let h = hex.hasPrefix("#") ? String(hex.dropFirst()) : hex
+        guard h.count == 6, let v = UInt32(h, radix: 16) else { return nil }
+        self.init(srgbRed: CGFloat(v >> 16) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+    }
+}
