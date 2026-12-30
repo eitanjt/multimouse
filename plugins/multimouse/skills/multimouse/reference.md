@@ -100,5 +100,6 @@ First check that `--at` is inside the part that scrolls and that you are not alr
 ## Limits
 
 - It cannot use the Dock, the system menu bar, drag between two apps, or use `--screen` on a second display. Use keyboard shortcuts in place of the menu bar, and `open -a <App>` to launch an app.
-- A clicked app may come up for a moment before the user's window goes back on top.
+- A clicked window stays behind the user's. A few apps may still come up to just behind the window in use, such as iPhone Mirroring.
+- While a button is held with `down`, or a menu is open, a fully covered browser is not woken, so its page may look older than it is.
 - If the user works in another window of the same app, some of their typing can land in yours.

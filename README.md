@@ -5,7 +5,7 @@
 <p align="center"><img src="assets/hero.png" width="820" alt="Two named pointers, claude and helper, working in windows behind yours while your own cursor stays normal"></p>
 
 - **You are never interrupted.** Your cursor, keyboard and front window stay yours.
-- **It works behind your windows.** A covered window still gets every click, and you see it see-through while it is being used.
+- **It works behind your windows.** A covered window still gets every click, and a small picture-in-picture view in the corner follows the pointer so you can watch.
 - **You always know who is doing what.** Each pointer shows a name, a color and its task.
 - **Several at once.** Different agents can work in different windows at the same time.
 - **You can stop it any time** from the menu bar icon.
@@ -105,10 +105,11 @@ A click sends out a circle, a double click a bigger one, and a right click squar
 - This is an early version. It has only been tested on macOS 27 with Apple silicon.
 - The app is not notarized by Apple. The installer above works, but macOS blocks the zip if you download it in a browser.
 - It uses private macOS calls, so a macOS update may break it.
-- A clicked app raises its window for a moment before yours goes back on top. Other windows in between may end up behind.
+- A window stays behind yours when it is clicked. A few apps still bring themselves up, up to just behind the window you are using: macOS does it when its Writing Tools button appears beside selected text, and iPhone Mirroring may do it on a tap.
+- To keep a window behind, clicks carry an unusual click count. A web page that reads the count (`event.detail`) sees 257 for a plain click.
 - If you work in another window of the same app, some of your typing can land in the session's window.
-- Some apps, such as Chrome, pause while fully covered. MultiMouse brings the window up for an instant to wake them, which you may see as a flicker.
-- While a covered window is shown see-through, macOS shows its screen recording indicator.
+- Some apps, such as Chrome, pause while fully covered. MultiMouse wakes them behind a still picture of your screen, so that part of the screen stands still for a fraction of a second.
+- While the corner view is open, macOS shows its screen recording indicator.
 - Not supported: the Dock, the system menu bar, dragging between apps, and `--screen` on a second display.
 
 ## Update or remove

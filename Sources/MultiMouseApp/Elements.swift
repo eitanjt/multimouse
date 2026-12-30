@@ -78,6 +78,56 @@ enum AX {
     private static func isChromium(_ pid: pid_t) -> Bool {
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map { id in chromium.contains(where: id.hasPrefix) } ?? false
     }
+    /// A Chromium browser, or an app built on Chromium.
+    static func isEngine(_ pid: pid_t) -> Bool {
+        let frameworks = NSRunningApplication(processIdentifier: pid)?.bundleURL?.appendingPathComponent("Contents/Frameworks").path ?? ""
+        return isChromium(pid) || ["Electron Framework", "Chromium Embedded Framework"].contains {
+            FileManager.default.fileExists(atPath: "\(frameworks)/\($0).framework")
+        }
+    }
+
+    enum Spot { case native, field, control, page, unknown }
+    private static let fields: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole]
+    private static let controls: Set<String> = [kAXButtonRole, "AXLink", kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, kAXMenuButtonRole]
+
+    /// What is under a point of a window. Browser engines treat clicks differently from other Mac apps.
+    /// `unknown` when that is not certain: taking a text field for something else can cost the user its text.
+    static func spot(_ win: Win, _ p: CGPoint) -> Spot {
+        prepare(win.pid)
+        var at: AXUIElement?, page: AXUIElement?, field = false, control = false
+        let limit = now() + 0.3 // an app that was never asked before may answer the first time with an error
+        while AXUIElementCopyElementAtPosition(app(win.pid), Float(p.x), Float(p.y), &at) != .success, now() < limit { usleep(20000) }
+        for _ in 0..<80 {
+            guard let e = at, let role = get(e, kAXRoleAttribute) as? String, role != kAXWindowRole else { break }
+            if role == "AXWebArea" { page = e } // the outermost one, not a frame inside it
+            if fields.contains(role) || get(e, "AXEditableAncestor") != nil { field = true }
+            guard let up = get(e, kAXParentAttribute), CFGetTypeID(up) == AXUIElementGetTypeID() else { break }
+            at = (up as! AXUIElement)
+        }
+        guard let page else { return isEngine(win.pid) ? .unknown : .native }
+        if field { return .field }
+
+        // A covered Chromium answers with whatever was asked about before, so look through the page itself as well.
+        let names = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute] as CFArray
+        let deadline = now() + 0.4
+        var stack = [page], seen = 0
+        while let e = stack.popLast() {
+            guard now() < deadline else { return .unknown }
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(e, names, [], &raw) == .success, let v = raw as? [AnyObject], v.count == 4 else { continue }
+            seen += 1
+            stack += v[3] as? [AXUIElement] ?? []
+            guard let role = v[0] as? String, fields.contains(role) || controls.contains(role),
+                  CFGetTypeID(v[1]) == AXValueGetTypeID(), CFGetTypeID(v[2]) == AXValueGetTypeID() else { continue }
+            var o = CGPoint.zero, size = CGSize.zero
+            AXValueGetValue(v[1] as! AXValue, .cgPoint, &o); AXValueGetValue(v[2] as! AXValue, .cgSize, &size)
+            guard CGRect(origin: o, size: size).contains(p) else { continue }
+            if fields.contains(role) { return .field }
+            control = true
+        }
+        return control ? .control : seen > 1 ? .page : .unknown
+    }
+
     /// Chromium suspends pages it thinks nobody can see, and then exposes no web area.
     static func hidesPage(_ win: Win) -> Bool {
         guard isChromium(win.pid), let root = window(win.pid, win.id) else { return false }

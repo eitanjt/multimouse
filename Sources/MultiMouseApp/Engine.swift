@@ -11,7 +11,7 @@ final class Session {
     // Everything below is guarded by Engine.lock.
     var pos: CGPoint                 // screen points, top-left origin
     var rel: CGPoint?                // position inside `window`, so the pointer rides along with it
-    var held: (win: Win, button: CGMouseButton, number: Int64)?
+    var held: (win: Win, button: CGMouseButton, number: Int64, count: Int)?
     var scale = 1.0                  // image pixels per point in the latest look; x y are given in those pixels
     var last = "started", lastTime = now()
     var task: String?                // what the pointer is for, shown next to it
@@ -20,8 +20,11 @@ final class Session {
     var wokeAt = -10.0
     var note: String?                // something to tell the caller about the action that just ran
     var pageTries = 0                // attempts to make a covered browser list its page controls
-    var live: Ghost?
+    var live: Feed?
     var unsettled: Win?              // left active because one of its menus is open
+    var above: [Win] = []            // what covered the window before the current gesture, front to back
+    var web = false                  // shows web content, which stops drawing while fully covered
+    var stale = false                // acted since the window last had a chance to draw
     init(name: String, color: String, window: Int?, app: String, pos: CGPoint) {
         self.name = name; self.color = color; self.window = window; self.app = app; self.pos = pos
     }
@@ -49,7 +52,7 @@ final class Engine {
     private var colors: [String: String]
     private var pidGates: [pid_t: NSLock] = [:]
     private var pausedFlag = false
-    private var ghosts: [String: Ghost] = [:], coveredAt: [String: Double] = [:] // main thread only
+    private var feeds: [String: Feed] = [:], coveredAt: [String: Double] = [:] // main thread only
     private let colorFile = Paths.support.appendingPathComponent("colors.json")
     var onChange: () -> Void = {}
 
@@ -197,14 +200,14 @@ final class Engine {
         locked { s.ended = true }        // stops a long action early
         s.gate.lock(); defer { s.gate.unlock() }
         settle(s)
-        let held = locked { () -> (Win, CGMouseButton, Int64)? in
+        let held = locked { () -> (win: Win, button: CGMouseButton, number: Int64, count: Int)? in
             defer { s.held = nil }
             if sessions[s.name] === s { sessions[s.name] = nil }
             return s.held
         }
-        if let (w, b, n) = held {
+        if let (w, b, n, count) = held {
             let p = locked { s.pos }
-            injector.mouse(.up, w, CGPoint(x: p.x - w.bounds.minX, y: p.y - w.bounds.minY), button: b, number: n)
+            injector.mouse(.up, w, CGPoint(x: p.x - w.bounds.minX, y: p.y - w.bounds.minY), button: b, count: release(count), number: n)
         }
         DispatchQueue.main.async {
             if self.locked({ self.sessions[s.name] }) == nil { self.overlay.remove(s.name) }
@@ -328,7 +331,8 @@ final class Engine {
 
     /// Runs a gesture with `w` believing it has focus, then puts everything back.
     /// Pointers in the same app take turns, so their presses and keys never mix.
-    private func focused<T>(_ s: Session, _ w: Win, _ f: () throws -> T) throws -> T {
+    /// `comesUp`: the gesture brings the window up, which a still picture then hides from the user.
+    private func focused(_ s: Session, _ w: Win, comesUp: Bool = false, _ f: () throws -> Void) throws {
         let g: NSLock = locked { if let g = pidGates[w.pid] { return g }; let g = NSLock(); pidGates[w.pid] = g; return g }
         g.lock(); defer { g.unlock() }
         // An open menu blocks its whole app. If it is not ours, wait for it rather than lose the input.
@@ -361,37 +365,100 @@ final class Engine {
             return try f()
         }
         if front == w.pid && userID == w.id { return try f() }  // the user is in this very window
+        func gesture() throws { try behind(s, w, front: front, user: user, f) }
+        // Only from here on, so that the picture never stays up while waiting for a turn or a menu.
+        if comesUp { try Still.over(w, gesture) } else { try gesture() }
+    }
 
+    /// The part of `focused` for a window the user is not in. `front` and `user` are the app and window they are in.
+    private func behind(_ s: Session, _ w: Win, front: pid_t?, user: AXUIElement?, _ f: () throws -> Void) throws {
+        locked { s.stale = true }
         if front != w.pid { injector.setActive(true, w) }
         // A click outside the window gives it key focus; otherwise the real click would be spent on that.
         // Well outside, because two of these near an edge or corner count as a double-click and resize the window.
         let n = injector.nextEventNumber(), off = CGPoint(x: -300, y: -300)
+        let above = covers(w)
         injector.mouse(.down, w, off, number: n); injector.mouse(.up, w, off, number: n)
         usleep(30000)
-        locked { s.unsettled = w }
+        locked { s.unsettled = w; s.above = above }
         defer {
             usleep(30000)
             if !menus(w.pid).isEmpty { usleep(300_000) } // a menu ignores clicks right after it opens
             if front == w.pid, let user, menus(w.pid).isEmpty { // the user is in another window of this app: hand the keyboard back
                 locked { s.unsettled = nil }
+                restore(above, over: w)
                 AXUIElementPerformAction(user, kAXRaiseAction as CFString)
                 AXUIElementSetAttributeValue(user, kAXMainAttribute as CFString, kCFBooleanTrue)
             } else { settle(s) }
         }
-        return try f()
+        try f()
     }
 
-    /// Undoes `focused` once no menu is open: the app goes back to inactive and the user's own window back on top,
-    /// because apps raise a window when it is clicked.
+    private enum Press { case click(Int), hold, drag }
+
+    /// The click counts to send, one per press, so that the window stays where it is.
+    /// macOS brings a window up when a press has a click count of exactly 1, and at no other count.
+    /// Most apps take 0 as a plain click. A web page gets no `click` event from 0, but does from any count above it.
+    private func counts(_ s: Session, _ w: Win, _ g: CGPoint, _ press: Press, _ flags: CGEventFlags) -> [Int] {
+        var clicks = 1
+        if case .click(let n) = press { clicks = n }
+        let normal = Array(1...clicks)
+        if s.window == nil || w.isMenu { return normal }
+        if isPhone(w) { return normal } // not known to take other counts
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front == w.pid,
+           AX.focusedWindow(front).flatMap(AX.id) == w.id { return normal } // the user is in this very window
+        if case .drag = press { return [0] }
+        let many = 257 // not 2 or 3, which pages may give a meaning of their own
+        var spot = AX.spot(w, g)
+        if spot == .unknown, fullyCovered(w) { try? refresh(s, w); spot = AX.spot(w, g) }
+        locked { s.web = spot != .native }
+        if case .hold = press { return [spot == .control ? many : 0] } // elsewhere it may become a drag, and 257 selects whole lines
+        switch spot {
+        case .native: return [0] + normal.dropFirst()
+        case .unknown: return normal // could be a text field, so do not risk selecting its text
+        case .control, .page: return [many] + normal.dropFirst()
+        // A high count selects the line, which typing would replace. The 0 puts the caret back where the click was.
+        // With shift the first press would already extend the selection by whole lines, so only the 0 is sent.
+        case .field: return clicks > 1 ? [many] + normal.dropFirst() : flags.contains(.maskShift) ? [0] : [many, 0]
+        }
+    }
+
+    /// iPhone Mirroring. Its name differs per language.
+    private func isPhone(_ w: Win) -> Bool { NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier == "com.apple.ScreenContinuity" }
+
+    /// The click count for the release after a press with count `down`. A press on something that can be dragged, such as
+    /// a table row or selected text, leaves the decision to the release, and that brings the window up at 1 and also at 0.
+    private func release(_ down: Int) -> Int { down == 0 ? 257 : down }
+
+    /// Undoes `focused` once no menu is open: the app goes back to inactive, and if its window came up,
+    /// everything that covered it goes back on top.
     private func settle(_ s: Session) {
         guard let w = locked({ s.unsettled }), menus(w.pid).isEmpty else { return }
-        locked { s.unsettled = nil }
+        let above = locked { s.unsettled = nil; return s.above }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if front != w.pid { injector.setActive(false, w) }
-        guard let front, let user = AX.focusedWindow(front), let userID = AX.id(user), userID != w.id else { return }
+        let user = front.flatMap(AX.focusedWindow), userID = user.flatMap(AX.id)
+        restore(above, over: w)
+        guard let user, let userID, userID != w.id else { return }
         let order = Win.list(onscreenOnly: true).map(\.id)
         if let a = order.firstIndex(of: w.id), let b = order.firstIndex(of: userID), a < b {
             AXUIElementPerformAction(user, kAXRaiseAction as CFString)
+        }
+    }
+
+    /// The windows on top of any part of `w`, front to back.
+    private func covers(_ w: Win) -> [Win] {
+        let front = Win.list(onscreenOnly: true)
+        guard let i = front.firstIndex(where: { $0.id == w.id }) else { return [] }
+        return front[..<i].filter { $0.isUsable && !$0.isMenu && $0.bounds.intersects(w.bounds) }
+    }
+
+    /// Puts the windows of `above` that ended up behind `w` back on top of it, in their old order.
+    private func restore(_ above: [Win], over w: Win) {
+        let order = Win.list(onscreenOnly: true).map(\.id)
+        guard let a = order.firstIndex(of: w.id) else { return }
+        for v in above.reversed() where (order.firstIndex(of: v.id) ?? -1) > a {
+            if let e = AX.window(v.pid, v.id) { AXUIElementPerformAction(e, kAXRaiseAction as CFString) }
         }
     }
 
@@ -401,32 +468,43 @@ final class Engine {
         let front = Win.list(onscreenOnly: true)
         guard let i = front.firstIndex(where: { $0.id == w.id }) else { return false }
         let over = front[..<i].filter { $0.isUsable && $0.alpha >= 1 }.map(\.bounds)
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), n: UInt32 = 0
+        CGGetActiveDisplayList(16, &ids, &n)
+        let displays = ids.prefix(Int(n)).map(CGDisplayBounds)
         for a in 0...20 {
             for b in 0...20 {
                 let p = CGPoint(x: w.bounds.minX + 1 + (w.bounds.width - 2) * CGFloat(a) / 20, y: w.bounds.minY + 1 + (w.bounds.height - 2) * CGFloat(b) / 20)
-                if !over.contains(where: { $0.contains(p) }) { return false }
+                // A part beyond the edge of the screen is as hidden as a covered one.
+                if displays.contains(where: { $0.contains(p) }), !over.contains(where: { $0.contains(p) }) { return false }
             }
         }
         return true
     }
 
     /// Brings a covered window up for an instant so its app starts drawing again, running `f` meanwhile.
+    /// The user does not see it: a picture of the screen covers the spot until everything is back in place.
     private func raised(_ s: Session, _ w: Win, _ f: () -> Void = {}) throws {
         // Two of these in quick succession would be a double-click on the corner, which resizes the window.
         let wait = 1 - (now() - locked { s.wokeAt })
         if wait > 0 { usleep(UInt32(wait * 1e6)) }
-        try focused(s, w) {
+        try focused(s, w, comesUp: true) {
             // The exact corner is outside the rounded window shape: it raises the window but touches nothing in it.
             let n = injector.nextEventNumber()
             injector.mouse(.down, w, .zero, number: n); usleep(10000); injector.mouse(.up, w, .zero, number: n)
-            locked { s.wokeAt = now() }
+            locked { s.wokeAt = now(); s.stale = false }
             usleep(60000)
             f()
         }
     }
 
+    /// Chrome handles the click that woke it late, and would take it for the end of a press that follows too soon.
+    private func waitAfterWake(_ s: Session) {
+        let since = now() - locked { s.wokeAt }
+        if since < 0.6 { usleep(UInt32((0.6 - since) * 1e6)) }
+    }
+
     /// Waits for the live view's content to differ from `old`.
-    private func changed(_ g: Ghost, from old: Int?, within limit: Double) -> Bool {
+    private func changed(_ g: Feed, from old: Int?, within limit: Double) -> Bool {
         let end = now() + limit
         repeat { usleep(30000); if g.fingerprint != old { return true } } while now() < end
         return false
@@ -526,7 +604,7 @@ final class Engine {
             try focused(s, w) {
                 let n = injector.nextEventNumber()
                 injector.mouse(.down, w, CGPoint(x: a.x - w.bounds.minX, y: a.y - w.bounds.minY), number: n)
-                locked { s.held = (w, .left, n) }
+                locked { s.held = (w, .left, n, 1) }
                 glide(s, w, b, duration: duration ?? 0.25)
                 injector.mouse(.up, w, CGPoint(x: b.x - w.bounds.minX, y: b.y - w.bounds.minY), number: n)
                 locked { s.held = nil }
@@ -569,15 +647,19 @@ final class Engine {
 
     /// Makes sure what `look` sees is current.
     private func refresh(_ s: Session, _ w: Win) throws {
-        guard fullyCovered(w) else { return }
+        guard fullyCovered(w) else { return locked { s.stale = false } }
+        // Waking it takes a click, which would end a press or close an open menu.
+        if locked({ s.held }) != nil || !menus(w.pid).isEmpty { return }
         AX.prepare(w.pid)
-        let hidden = AX.hidesPage(w) && locked { s.pageTries < 3 }
+        var hidden = AX.hidesPage(w) && locked { s.pageTries < 3 }
+        let wait = now() + 0.3 // a page that was never asked for its controls needs a moment, not a raise
+        while hidden, now() < wait { usleep(100_000); hidden = AX.hidesPage(w) }
         if hidden {
             locked { s.pageTries += 1 }
             try raised(s, w)
             let limit = now() + 1
             while now() < limit { usleep(100_000); if !AX.hidesPage(w) { locked { s.pageTries = 0 }; return } }
-        } else if locked({ s.asleep }) != .no, now() - locked({ s.wokeAt }) > 1.5 {
+        } else if locked({ s.stale && s.web }) || AX.isEngine(w.pid) && locked({ s.stale }) || locked({ s.asleep }) != .no && now() - locked({ s.wokeAt }) > 1.5 {
             try raised(s, w)
             usleep(150_000)
         }
@@ -602,6 +684,7 @@ final class Engine {
         var g = pos
         if let x = r.x, let y = r.y { g = global(x, y) }
         else if let label = r.text, ["move", "click", "down"].contains(r.cmd) { g = try locate(s, label) }
+        locked { s.stale = true } // after `locate`, which may have woken the window
 
         switch r.cmd {
         case "move":
@@ -610,13 +693,16 @@ final class Engine {
         case "click":
             let w = try target(s, g)
             glide(s, w, g, duration: r.duration, flags: flags)
-            try focused(s, w) {
-                for i in 1...max(1, min(3, r.count ?? 1)) {
+            let clicks = max(1, min(3, r.count ?? 1))
+            let counts = button == .left ? counts(s, w, g, .click(clicks), flags) : Array(1...clicks)
+            waitAfterWake(s)
+            try focused(s, w, comesUp: button == .left && counts[0] == 1) {
+                for (k, i) in counts.enumerated() {
                     let n = injector.nextEventNumber()
                     injector.mouse(.down, w, local(g, w), button: button, count: i, flags: flags, number: n)
-                    DispatchQueue.main.async { self.overlay.press(s.name, at: g, right: button == .right, count: i) }
+                    if k < clicks { DispatchQueue.main.async { self.overlay.press(s.name, at: g, right: button == .right, count: k + 1) } }
                     usleep(30000)
-                    injector.mouse(.up, w, local(g, w), button: button, count: i, flags: flags, number: n)
+                    injector.mouse(.up, w, local(g, w), button: button, count: release(i), flags: flags, number: n)
                     usleep(30000)
                 }
             }
@@ -625,22 +711,24 @@ final class Engine {
             if r.cmd == "drag", r.x2 == nil || r.y2 == nil { throw Failure("drag needs x1 y1 x2 y2") }
             let w = try target(s, g), n = injector.nextEventNumber()
             glide(s, w, g, duration: nil, flags: flags)
-            try focused(s, w) {
-                injector.mouse(.down, w, local(g, w), button: button, flags: flags, number: n)
+            let count = button == .left ? counts(s, w, g, r.cmd == "drag" ? .drag : .hold, flags)[0] : 1
+            waitAfterWake(s)
+            try focused(s, w, comesUp: button == .left && count == 1) {
+                injector.mouse(.down, w, local(g, w), button: button, count: count, flags: flags, number: n)
                 DispatchQueue.main.async { self.overlay.press(s.name, at: g, right: button == .right, count: 1) }
-                locked { s.held = (w, button, n) }
+                locked { s.held = (w, button, n, count) }
                 guard r.cmd == "drag" else { return }
                 usleep(60000)
                 let to = global(r.x2!, r.y2!)
                 glide(s, w, to, duration: r.duration ?? 0.4, flags: flags)
                 usleep(40000)
-                injector.mouse(.up, w, local(to, w), button: button, flags: flags, number: n)
+                injector.mouse(.up, w, local(to, w), button: button, count: release(count), flags: flags, number: n)
                 locked { s.held = nil }
             }
         case "up":
             guard let h = held else { throw Failure("no button is down") }
             if r.x != nil { glide(s, h.win, g, duration: r.duration, flags: flags) }
-            injector.mouse(.up, h.win, local(g, h.win), button: h.button, flags: flags, number: h.number)
+            injector.mouse(.up, h.win, local(g, h.win), button: h.button, count: release(h.count), flags: flags, number: h.number)
             locked { s.held = nil }
         case "scroll":
             let w = try target(s, g)
@@ -659,9 +747,8 @@ final class Engine {
                 injector.scroll(w, local(g, w), dx: 0, dy: 0, phase: .ended, flags: flags)
             }
             // iPhone Mirroring only scrolls where the phone's own pointer is.
-            let phone = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier == "com.apple.ScreenContinuity"
-            if let method = r.method ?? (phone ? "park" : nil) { try scroll(s, w, g, dx: x, dy: y, method: method, duration: r.duration, wheel: send) }
-            else if s.window != nil, !w.isMenu, fullyCovered(w) { try scrollCovered(s, w, send) } else { send() }
+            if let method = r.method ?? (isPhone(w) ? "park" : nil) { try scroll(s, w, g, dx: x, dy: y, method: method, duration: r.duration, wheel: send) }
+            else if s.window != nil, !w.isMenu, held == nil, fullyCovered(w) { try scrollCovered(s, w, send) } else { send() }
         case "type", "key":
             // Keys go to the session's window; in a screen session, to whatever the user would be typing into.
             let w: Win
@@ -692,11 +779,11 @@ final class Engine {
 
     // MARK: following windows (main thread)
 
-    /// Moves each pointer with its window, hides it when the window is on another Space,
-    /// and shows a see-through copy of the window while a session works underneath something else.
+    /// Moves each pointer with its window. While something covers the spot it works on, it is shown in a small window
+    /// in the corner instead. It hides when the window is on another Space: macOS cannot stream those, and trying blocks other captures.
     private func follow() {
         let ss = locked { Array(sessions.values) }
-        guard !ss.isEmpty || !ghosts.isEmpty else { return }
+        guard !ss.isEmpty || !feeds.isEmpty else { return }
         let front = Win.list(onscreenOnly: true)
         for s in ss {
             let (rel, pos, last) = locked { (s.rel, s.pos, s.lastTime) }
@@ -705,42 +792,42 @@ final class Engine {
             if locked({ s.unsettled }) != nil, now() - last > 0.5 { // the menu may have been dismissed some other way
                 DispatchQueue.global().async { if s.gate.try() { self.settle(s); s.gate.unlock() } }
             }
-            guard let i = front.firstIndex(where: { $0.id == id }) else {
-                overlay.setOpacity(s.name, 0); dropGhost(s.name); continue
-            }
+            guard let i = front.firstIndex(where: { $0.id == id }) else { overlay.setVisible(s.name, false); dropFeed(s); continue }
             let w = front[i]
-            overlay.setOpacity(s.name, 1)
+            let g = CGPoint(x: w.bounds.minX + rel.x, y: w.bounds.minY + rel.y)
             if s.gate.try() {
-                let g = CGPoint(x: w.bounds.minX + rel.x, y: w.bounds.minY + rel.y)
                 if hypot(g.x - pos.x, g.y - pos.y) > 0.5 {
                     locked { s.pos = g }
-                    overlay.move(s.name, Motion(from: pos, to: g, start: now(), duration: 0.15, bow: 0))
+                    // In the small window only the content moves, so there is nothing to catch up with.
+                    overlay.move(s.name, Motion(from: pos, to: g, start: now(), duration: feeds[s.name] == nil ? 0.15 : 0, bow: 0))
                 }
                 s.gate.unlock()
             }
-            // Always see-through while anything is on top. The short delay hides the brief raise during a click.
-            let area = w.bounds.width * w.bounds.height
-            if front[..<i].contains(where: {
-                guard $0.isUsable, !$0.isMenu else { return false }
-                let o = $0.bounds.intersection(w.bounds)
-                return !o.isNull && o.width * o.height > area * 0.02
-            }) { coveredAt[s.name] = now() }
-            guard now() - (coveredAt[s.name] ?? -1) < 0.7, CGPreflightScreenCaptureAccess() else { dropGhost(s.name); locked { s.live = nil }; continue }
-            if let g = ghosts[s.name], g.window != id || g.size != w.bounds.size || g.failed { g.stop(); ghosts[s.name] = nil }
-            if ghosts[s.name] == nil {
+            // The delay hides the brief raise during a click.
+            if front[..<i].contains(where: { $0.isUsable && !$0.isMenu && $0.bounds.contains(g) }) { coveredAt[s.name] = now() }
+            let hidden = now() - (coveredAt[s.name] ?? -10) < 1 && CGPreflightScreenCaptureAccess()
+            guard hidden else { overlay.setVisible(s.name, true); dropFeed(s); continue }
+            if let f = feeds[s.name], f.window != id || f.size != w.bounds.size || now() - (f.failedAt ?? .infinity) > 2 { f.stop(); feeds[s.name] = nil }
+            if feeds[s.name] == nil {
                 let name = s.name
-                let g = Ghost(w) { [weak self] in self?.overlay.setGhost(name, image: $0) }
-                ghosts[name] = g
-                locked { s.live = g }
+                let f = Feed(w, scale: Pip.zoom * Pip.backing) { [weak self] in
+                    guard let self, let image = self.feeds[name]?.image else { return }
+                    self.overlay.setImage(name, image)
+                }
+                feeds[name] = f
+                locked { s.live = f }
             }
-            overlay.showGhost(s.name, at: w.bounds)
+            let f = feeds[s.name]!
+            overlay.setVisible(s.name, f.failedAt != nil) // no picture to show: better a pointer over the wrong window than none
+            overlay.setPip(s.name, window: f.failedAt == nil ? w.bounds : nil, image: f.image)
         }
-        for name in ghosts.keys where !ss.contains(where: { $0.name == name }) { dropGhost(name) }
+        for name in feeds.keys where !ss.contains(where: { $0.name == name }) { feeds.removeValue(forKey: name)?.stop() }
     }
 
-    private func dropGhost(_ name: String) {
-        ghosts.removeValue(forKey: name)?.stop()
-        overlay.showGhost(name, at: nil)
+    private func dropFeed(_ s: Session) {
+        feeds.removeValue(forKey: s.name)?.stop()
+        locked { s.live = nil }
+        overlay.setPip(s.name, window: nil, image: nil)
     }
 }
 
