@@ -18,9 +18,6 @@ Open [Claude Code](https://claude.com/claude-code) and paste this:
 Set up https://github.com/eitanjt/multimouse for me. Follow "Setup steps for Claude" in its README.
 ```
 
-> [!NOTE]
-> The private screen is new in 0.3.0. The installer still gives the last published release, 0.1.0, until 0.3.0 is released. To get it now, [build it yourself](#build-it-yourself).
-
 Claude installs everything. You only switch on two permissions when System Settings opens:
 
 | Permission | Why |
