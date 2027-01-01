@@ -18,6 +18,36 @@ enum AX {
     static func window(_ pid: pid_t, _ wid: Int) -> AXUIElement? {
         (get(app(pid), kAXWindowsAttribute) as? [AXUIElement])?.first { id($0) == wid }
     }
+    static func windows(_ pid: pid_t) -> [Int] { (get(app(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []).compactMap(id) }
+    /// Position, size, and position again: an app may first fit the new size to the display the window is leaving.
+    static func setFrame(_ w: AXUIElement, _ f: CGRect, _ pid: pid_t) {
+        var p = f.origin, s = f.size
+        // While this is on, Chrome slides its windows across the screen instead of just putting them there.
+        let app = app(pid), slides = get(app, "AXEnhancedUserInterface") as? Bool == true
+        if slides { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanFalse) }
+        defer { if slides { AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) } }
+        guard let at = AXValueCreate(.cgPoint, &p), let size = AXValueCreate(.cgSize, &s) else { return }
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, at)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, size)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, at)
+    }
+    static func close(_ w: AXUIElement) {
+        guard let b = get(w, kAXCloseButtonAttribute), CFGetTypeID(b) == AXUIElementGetTypeID() else { return }
+        AXUIElementPerformAction(b as! AXUIElement, kAXPressAction as CFString)
+    }
+    /// Chooses "New Window" from the app's menus, found by its cmd+N so that the language does not matter.
+    static func newWindow(_ pid: pid_t) -> Bool {
+        guard let v = get(app(pid), kAXMenuBarAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return false }
+        for top in get(v as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+            for menu in get(top, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                for item in get(menu, kAXChildrenAttribute) as? [AXUIElement] ?? []
+                where get(item, kAXMenuItemCmdCharAttribute) as? String == "N" && get(item, kAXMenuItemCmdModifiersAttribute) as? Int == 0 {
+                    return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+                }
+            }
+        }
+        return false
+    }
     static func focusedWindow(_ pid: pid_t) -> AXUIElement? {
         guard let v = get(app(pid), kAXFocusedWindowAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
         return (v as! AXUIElement)
@@ -77,6 +107,10 @@ enum AX {
     }
     private static func isChromium(_ pid: pid_t) -> Bool {
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier.map { id in chromium.contains(where: id.hasPrefix) } ?? false
+    }
+    /// Browsers, where cmd+N always gives an empty window and the user's own is best left alone.
+    static func isBrowser(_ pid: pid_t) -> Bool {
+        isChromium(pid) || ["com.apple.Safari", "org.mozilla.firefox"].contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
     }
     /// A Chromium browser, or an app built on Chromium.
     static func isEngine(_ pid: pid_t) -> Bool {

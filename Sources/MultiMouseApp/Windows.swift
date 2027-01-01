@@ -34,6 +34,8 @@ struct Win {
         return ((CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id)) as? [[String: Any]]) ?? [])
             .compactMap(Win.init).first { $0.id == id }
     }
+    /// Also finds windows of a hidden app.
+    static func any(_ id: Int) -> Win? { get(id) ?? list(onscreenOnly: false).first { $0.id == id } }
     /// Topmost usable window at a screen point.
     static func at(_ p: CGPoint) -> Win? { list(onscreenOnly: true).first { $0.isUsable && $0.bounds.contains(p) } }
 

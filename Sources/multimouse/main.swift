@@ -9,10 +9,13 @@ FIRST RUN
   multimouse status                         which permissions are on
 
 SESSION
-  multimouse start <name> --app <app>       work in one window, in the background. It keeps working while
-                  | --window <id>           covered or on another Space, and does not take the user's focus.
-                  | --screen                work on the whole main display like a real cursor. Clicking a window
-                                            activates it, so this DOES take the user's focus.
+  multimouse start <name> --app <app>       work in one window, in the background, on a private screen that the
+                  | --window <id>           user does not see. It goes back to its place at the end. In a browser,
+                                            --app opens a new window with the user's logins. An app that is
+                                            not running is opened there too.
+                  | --screen                work on the whole main display like a real cursor, and take the user's
+                                            focus. Only if the user turned off "Work on a Private Screen".
+                  [--new]                   open a new window of the app (as cmd+N does) and work in that
                   [--color #RRGGBB]         otherwise one is picked and remembered for the name
                   --for '<task>'            what you are doing, in a few words. Shown next to the pointer with the
                                             name, so the user knows whose it is and what it is for.
@@ -90,6 +93,7 @@ func parse(_ verb: String, _ args: [String], name: String) throws -> Step {
         case "--app": r.app = try value()
         case "--window": r.window = Int(try num(value()))
         case "--screen": r.screen = true
+        case "--new": r.fresh = true
         case "--text": r.textOnly = true
         case "-o": r.path = URL(fileURLWithPath: try value()).path
         case "--at":

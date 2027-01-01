@@ -30,6 +30,12 @@ final class Injector {
         _ = post(&psn, &rec)
         usleep(20000)
     }
+    /// Makes an app the active one again with only this window coming forward, not all of its windows.
+    func bringBack(_ pid: pid_t, _ window: Int) {
+        var psn: UInt64 = 0
+        if let getPSN = Self.getPSN, let front = Self.setFront, getPSN(pid, &psn) == 0, front(&psn, UInt32(window), 0x200) == 0 { return } // 0x200: as if the user did it
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
     /// Hands a window one raw mouse-button record. `point` nil leaves the location blank, which only makes the window key.
     private func button(_ type: UInt8, _ win: Win, at point: CGPoint?, number: Int64) {
         guard let getPSN = Self.getPSN, let post = Self.postRecord else { return }
@@ -61,6 +67,7 @@ final class Injector {
     }
 
     private static let getPSN = symbol("GetProcessForPID", (@convention(c) (pid_t, UnsafeMutablePointer<UInt64>) -> Int32).self)
+    private static let setFront = symbol("_SLPSSetFrontProcessWithOptions", (@convention(c) (UnsafeMutablePointer<UInt64>, UInt32, UInt32) -> Int32).self)
     private static let postRecord = symbol("SLPSPostEventRecordTo", (@convention(c) (UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt8>) -> Int32).self)
 
     func nextEventNumber() -> Int64 { lock.lock(); defer { lock.unlock() }; eventNumber += 1; return eventNumber }

@@ -46,6 +46,7 @@ final class Engine {
 
     private let injector = Injector()
     private let overlay: Overlay
+    let desk = Desk()
     private let lock = NSLock()
     private var sessions: [String: Session] = [:]
     private var killed: Set<String> = []
@@ -61,6 +62,7 @@ final class Engine {
         colors = (try? JSONDecoder().decode([String: String].self, from: Data(contentsOf: colorFile))) ?? [:]
         let t = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.follow() }
         RunLoop.main.add(t, forMode: .common)
+        desk.recover()
     }
 
     private func locked<T>(_ f: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try f() }
@@ -68,9 +70,10 @@ final class Engine {
     var all: [SessionInfo] { locked { sessions.values.sorted { $0.name < $1.name } }.map(info) }
 
     private func info(_ s: Session) -> SessionInfo {
-        let size = s.window.map { Win.get($0)?.bounds.size ?? .zero } ?? CGDisplayBounds(CGMainDisplayID()).size
+        let w = s.window.flatMap(Win.get), away = w.map(desk.holds) ?? false
+        let size = s.window == nil ? CGDisplayBounds(CGMainDisplayID()).size : w?.bounds.size ?? .zero
         return locked {
-            var i = SessionInfo(name: s.name, color: s.color, target: s.window.map { "\(s.app), window \($0)" } ?? "screen",
+            var i = SessionInfo(name: s.name, color: s.color, target: s.window.map { "\(s.app), window \($0)" + (away ? ", private screen" : "") } ?? "screen",
                         width: size.width, height: size.height, lastAction: s.last, secondsAgo: now() - s.lastTime)
             i.task = s.task
             return i
@@ -98,7 +101,7 @@ final class Engine {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { Permissions.restart() }
             return res
         case "sessions": res.sessions = all; return res
-        case "start": res.session = try start(r); return res
+        case "start": (res.session, res.note) = try start(r); return res
         case "end": try end(find(r.name)); return res
         default: break
         }
@@ -144,7 +147,7 @@ final class Engine {
         return try locked {
             if let s = sessions[name] { return s }
             if killed.contains(name) { throw Failure("the user ended session '\(name)'; ask them before starting it again") }
-            throw Failure("no session '\(name)'; run: multimouse start \(name) --app <app> | --window <id> | --screen")
+            throw Failure("no session '\(name)'; run: multimouse start \(name) --app <app> | --window <id>")
         }
     }
     private func alive(_ s: Session) throws { if locked({ s.ended }) { throw Failure("session '\(s.name)' was ended") } }
@@ -158,7 +161,7 @@ final class Engine {
         }
     }
 
-    private func start(_ r: Request) throws -> SessionInfo {
+    private func start(_ r: Request) throws -> (SessionInfo, String?) {
         let name = (r.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.count <= 32 else { throw Failure("a name of 1 to 32 characters is required") }
         if let c = r.color, NSColor(hex: c) == nil { throw Failure("color must look like #FF3B6B") }
@@ -168,10 +171,20 @@ final class Engine {
             guard let w = win, w.pid != getpid() else { throw Failure("no window \(id); see: multimouse windows") }
         } else if let app = r.app {
             win = windows(app: app).first
-            if win == nil { throw Failure("no window of an app called '\(app)'; see: multimouse windows") }
-        } else if r.screen != true { throw Failure("choose --app <app>, --window <id> or --screen") }
+            if win == nil, r.fresh != true, !Desk.wanted, !browser(app) { throw Failure("no window of an app called '\(app)'; see: multimouse windows") }
+        } else if r.screen != true { throw Failure("choose --app <app> or --window <id>") }
+        else if Desk.wanted {
+            throw Failure("agents only work on the private screen. If the user wants --screen, they can turn off Work on a Private Screen in the MultiMouse menu")
+        }
 
-        if let old = locked({ sessions[name] }) { end(old) }
+        let old = locked { sessions[name] }
+        if let old { end(old, keep: win?.id) }
+        var note: String?, chosen: Int?
+        defer { if let o = old?.window, o != chosen { returnWindow(o) } } // it was kept for a session that did not take it
+        if win != nil || r.app != nil {
+            (win, note) = try settleIn(name, win, r)
+            chosen = win?.id
+        }
         let box = win?.bounds ?? CGDisplayBounds(CGMainDisplayID())
         let s: Session = locked {
             killed.remove(name)
@@ -188,7 +201,198 @@ final class Engine {
             return s
         }
         DispatchQueue.main.async { self.overlay.add(name, color: NSColor(hex: s.color)!, task: s.task, at: s.pos); self.onChange() }
-        return info(s)
+        if Desk.wanted, let w = win, !desk.holds(w) { moveOnceUnlocked(s, w, fresh: note == Self.lockedNew) }
+        return (info(s), note)
+    }
+
+    private func browser(_ app: String) -> Bool { pid(app).map(AX.isBrowser) ?? false }
+    private func pid(_ app: String) -> pid_t? {
+        NSWorkspace.shared.runningApplications.first { $0.activationPolicy == .regular && $0.localizedName?.localizedCaseInsensitiveContains(app) == true }?.processIdentifier
+    }
+
+    private static let lockedNew = "the Mac is locked. This new window moves to the private screen once it is unlocked"
+
+    /// Picks the window to work in and moves it to the private screen. Says what the caller should know.
+    /// While the user wants a private screen nothing is done on theirs: what cannot move is refused.
+    private func settleIn(_ name: String, _ win: Win?, _ r: Request) throws -> (Win, String?) {
+        let away = Desk.wanted
+        guard AXIsProcessTrusted() else { throw Failure("MultiMouse needs Accessibility permission: System Settings > Privacy & Security > Accessibility") }
+        let running = win?.pid ?? r.app.flatMap(pid)
+        // The user's own browser window is best left alone, so a session gets one of its own unless it asked for a certain window.
+        let fresh = r.fresh == true || win == nil || r.window == nil && away && AX.isBrowser(win!.pid)
+        if fresh {
+            if away, r.fresh != true, let mine = desk.own(name), let app = r.app, mine.app.localizedCaseInsensitiveContains(app) { return (mine, nil) }
+            guard let running else {
+                guard away, let app = r.app else { throw Failure("no running app called '\(r.app ?? "")'; start it with: open -g -a <App>") }
+                return try open(app, nil, name)
+            }
+            // Without a window, an app shows its usual one when it is opened again. In some, cmd+N would make a new note or message.
+            if away, r.fresh != true, !AX.isBrowser(running) { return try open(r.app!, running, name) }
+            if !away { return (try newWindow(running), nil) }
+            if Desk.macLocked { return (try newWindow(running), Self.lockedNew) }
+            try desk.prepare()
+            try waitForPause()
+            // Apps open windows on the user's screen. They see a picture of it until the window is gone from there.
+            let w = try Still.over(desk.outside) { () -> Win in
+                let user = NSWorkspace.shared.frontmostApplication?.processIdentifier, w = try newWindow(running)
+                do { try desk.take(w, owner: name) } catch { AX.window(w.pid, w.id).map(AX.close); throw error }
+                let limit = now() + 0.3
+                while NSWorkspace.shared.frontmostApplication?.processIdentifier != user, now() < limit { usleep(10_000) }
+                return w
+            }
+            return (Win.get(w.id) ?? w, Self.stays)
+        }
+        let win = win!
+        guard away else { returnWindow(win.id); return (Win.get(win.id) ?? win, nil) }
+        if desk.holds(win) { return (win, nil) }
+        if Desk.macLocked { return (win, "the Mac is locked. The window moves to the private screen once it is unlocked") }
+        if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front == win.pid, AX.focusedWindow(front).flatMap(AX.id) == win.id,
+           CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!) < 60 {
+            throw Failure("the user is in this very window. For a window of your own, start with --new, or ask the user to switch to something else")
+        }
+        try desk.take(win, above: covers(win))
+        return (Win.get(win.id) ?? win, nil)
+    }
+    private static let stays = "this is a new window on the private screen, and it stays there after `end`. Close it when it is no longer needed"
+
+    /// A window that could not move because the Mac was locked goes to the private screen as soon as that is possible.
+    private func moveOnceUnlocked(_ s: Session, _ w: Win, fresh: Bool) {
+        DispatchQueue.global().async { [self] in
+            while Desk.macLocked { if locked({ s.ended }) { return }; sleep(1) }
+            s.gate.lock(); defer { s.gate.unlock() }
+            guard !locked({ s.ended }), let w = Win.get(w.id) else { return }
+            do { try desk.take(w, above: covers(w), owner: fresh ? s.name : nil) }
+            catch { DispatchQueue.global().async { self.end(s) } } // not on the user's screen
+        }
+    }
+
+    /// Starts an app, or has it show its window again, without bringing it to the front. What it opens goes to the private screen.
+    private func open(_ app: String, _ running: pid_t?, _ name: String) throws -> (Win, String?) {
+        let url = running.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleURL } ?? Self.find(app)
+        guard let url else { throw Failure("no app called '\(app)'") }
+        let sleeping = Desk.macLocked
+        if !sleeping { try desk.prepare() } // first, so that the window is on the user's screen for as short as possible
+        try waitForPause()
+        let known = Set(Win.list(onscreenOnly: false).map(\.id)), user = userPlace()
+        let c = NSWorkspace.OpenConfiguration(), done = DispatchSemaphore(value: 0)
+        c.activates = false; c.addsToRecentItems = false
+        c.hides = !sleeping // its windows move while nobody can see them
+        var pid: pid_t?, failed: Error?
+        NSWorkspace.shared.openApplication(at: url, configuration: c) { a, e in pid = a?.processIdentifier; failed = e; done.signal() }
+        guard done.wait(timeout: .now() + 30) == .success, let pid else { throw Failure(failed?.localizedDescription ?? "\(app) did not start") }
+        let it = NSRunningApplication(processIdentifier: pid), limit = now() + 20
+        defer { it?.unhide() }
+        while now() < limit {
+            // Hidden windows are not in the list of those on screen.
+            if let w = (sleeping ? standard(pid) : AX.windows(pid).compactMap(Win.any)).first(where: { $0.bounds.width > 100 && $0.bounds.height > 100 }) {
+                guardFocus(pid, user, for: 2)
+                if sleeping { return (w, Self.lockedNew) }
+                try desk.take(w, owner: name)
+                usleep(300_000) // an app may open several when it starts
+                for v in AX.windows(pid).compactMap(Win.any) where v.id != w.id && !known.contains(v.id) { try? desk.take(v, owner: name) }
+                it?.unhide()
+                adopt(pid, known.union(AX.windows(pid)), name, for: 2)
+                let shown = now() + 2
+                while Win.get(w.id)?.onscreen != true, now() < shown { usleep(20_000) }
+                return (Win.get(w.id) ?? w, Self.stays)
+            }
+            usleep(10_000)
+        }
+        throw Failure("\(app) is open but shows no window")
+    }
+    private static func find(_ app: String) -> URL? {
+        let dirs = ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", NSHomeDirectory() + "/Applications", "/System/Library/CoreServices"]
+        let all = dirs.flatMap { d in ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).filter { $0.hasSuffix(".app") }.map { URL(fileURLWithPath: d + "/" + $0) } }
+        func name(_ u: URL) -> String { u.deletingPathExtension().lastPathComponent }
+        return all.first { name($0).localizedCaseInsensitiveCompare(app) == .orderedSame || FileManager.default.displayName(atPath: $0.path).localizedCaseInsensitiveCompare(app) == .orderedSame }
+            ?? all.first { name($0).localizedCaseInsensitiveContains(app) }
+    }
+
+    /// The app's ordinary windows on screen.
+    private func standard(_ pid: pid_t) -> [Win] {
+        Win.list(onscreenOnly: true).filter { $0.pid == pid && $0.isUsable && !$0.isMenu && $0.layer == 0 && $0.bounds.width > 100 && $0.bounds.height > 100 }
+    }
+
+    /// For a while, moves windows that the app opens by itself, such as a pop-up of a page, to the private screen as well.
+    private func adopt(_ pid: pid_t, _ known: Set<Int>, _ name: String, for seconds: Double) {
+        DispatchQueue.global().async { [self] in
+            let start = now()
+            var known = known
+            while now() - start < seconds {
+                usleep(20_000)
+                for w in standard(pid) where !known.contains(w.id) {
+                    // In the app the user is in, a window may be one they opened.
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                       [.keyDown, .leftMouseDown].contains(where: { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < now() - start }) { return }
+                    known.insert(w.id)
+                    if !desk.holds(w) { try? desk.take(w, owner: name) }
+                }
+            }
+        }
+    }
+
+    /// A new window may take the keyboard for an instant, so not in the middle of a word.
+    private func waitForPause() throws {
+        let limit = now() + 8
+        while CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown) < 1 {
+            guard now() < limit else { throw Failure("the user is typing; try again in a moment") }
+            usleep(100_000)
+        }
+    }
+
+    private func userPlace() -> (app: pid_t?, window: AXUIElement?) {
+        let p = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        return (p, p.flatMap(AX.focusedWindow))
+    }
+    /// Some apps come to the front when they open a window. For a moment, hand the keyboard back whenever that happens.
+    private func guardFocus(_ pid: pid_t, _ place: (app: pid_t?, window: AXUIElement?), for seconds: Double = 1) {
+        let turn = gate(pid)
+        DispatchQueue.global().async { [self] in
+            let start = now(), limit = start + seconds
+            repeat {
+                usleep(15_000)
+                // Not while a session acts in this app: its keys would land in the user's window. It hands the keyboard back itself.
+                guard turn.try() else { continue }
+                defer { turn.unlock() }
+                if locked({ sessions.values.contains { $0.unsettled?.pid == pid || $0.held?.win.pid == pid } }) { continue }
+                // From here on it is the user who chooses, with a click or a shortcut such as cmd+tab.
+                if [.leftMouseDown, .rightMouseDown, .flagsChanged].contains(where: { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < now() - start }) { return }
+                if let user = place.app, let window = place.window, let f = NSWorkspace.shared.frontmostApplication?.processIdentifier, f == pid,
+                   f != user || AX.focusedWindow(user).flatMap(AX.id) != AX.id(window) {
+                    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+                    if f != user { injector.bringBack(user, AX.id(window) ?? 0) }
+                }
+            } while now() < limit
+        }
+    }
+
+    private func newWindow(_ pid: pid_t) throws -> Win {
+        try waitForPause()
+        let before = Set(standard(pid).map(\.id)), user = userPlace()
+        guard AX.newWindow(pid) else { throw Failure("this app has no cmd+N command; start with --window <id> instead") }
+        let limit = now() + 5
+        while now() < limit {
+            if let w = standard(pid).first(where: { !before.contains($0.id) }) { guardFocus(pid, user); return w }
+            usleep(10_000)
+        }
+        throw Failure("the app did not open a new window")
+    }
+
+    /// Returns a window from the private screen when no session works in it any more.
+    private func returnWindow(_ window: Int) {
+        if !locked({ sessions.values.contains { $0.window == window } }) { desk.giveBack(window: window) }
+    }
+
+    /// Takes the private screen away. Sessions there end, as they may not go on on the user's screen.
+    func closeDesk(quitting: Bool = false) {
+        if !quitting {
+            for s in locked({ Array(sessions.values) }) where s.window.flatMap(Win.get).map(desk.holds) == true {
+                locked { _ = killed.insert(s.name) }
+                end(s)
+            }
+        }
+        desk.close(quitting: quitting)
     }
 
     /// Ends a session from the menu; the name is remembered so its owner is told why.
@@ -196,7 +400,8 @@ final class Engine {
         guard let s = locked({ () -> Session? in killed.insert(name); return sessions[name] }) else { return }
         DispatchQueue.global().async { self.end(s) }
     }
-    private func end(_ s: Session) {
+    /// `keep`: a window that is about to be used again, so it need not travel back and forth.
+    private func end(_ s: Session, keep: Int? = nil) {
         locked { s.ended = true }        // stops a long action early
         s.gate.lock(); defer { s.gate.unlock() }
         settle(s)
@@ -209,6 +414,7 @@ final class Engine {
             let p = locked { s.pos }
             injector.mouse(.up, w, CGPoint(x: p.x - w.bounds.minX, y: p.y - w.bounds.minY), button: b, count: release(count), number: n)
         }
+        if let w = s.window, w != keep { returnWindow(w) }
         DispatchQueue.main.async {
             if self.locked({ self.sessions[s.name] }) == nil { self.overlay.remove(s.name) }
             self.onChange()
@@ -330,10 +536,11 @@ final class Engine {
     }
 
     /// Runs a gesture with `w` believing it has focus, then puts everything back.
+    private func gate(_ pid: pid_t) -> NSLock { locked { if let g = pidGates[pid] { return g }; let g = NSLock(); pidGates[pid] = g; return g } }
     /// Pointers in the same app take turns, so their presses and keys never mix.
     /// `comesUp`: the gesture brings the window up, which a still picture then hides from the user.
     private func focused(_ s: Session, _ w: Win, comesUp: Bool = false, _ f: () throws -> Void) throws {
-        let g: NSLock = locked { if let g = pidGates[w.pid] { return g }; let g = NSLock(); pidGates[w.pid] = g; return g }
+        let g = gate(w.pid)
         g.lock(); defer { g.unlock() }
         // An open menu blocks its whole app. If it is not ours, wait for it rather than lose the input.
         if s.window != nil, !w.isMenu, locked({ s.unsettled }) == nil {
@@ -367,12 +574,21 @@ final class Engine {
         if front == w.pid && userID == w.id { return try f() }  // the user is in this very window
         func gesture() throws { try behind(s, w, front: front, user: user, f) }
         // Only from here on, so that the picture never stays up while waiting for a turn or a menu.
-        if comesUp { try Still.over(w, gesture) } else { try gesture() }
+        if comesUp, !desk.holds(w) { try Still.over(w, gesture) } else { try gesture() }
     }
 
     /// The part of `focused` for a window the user is not in. `front` and `user` are the app and window they are in.
     private func behind(_ s: Session, _ w: Win, front: pid_t?, user: AXUIElement?, _ f: () throws -> Void) throws {
         locked { s.stale = true }
+        let before = desk.holds(w) ? Win.list(onscreenOnly: true).filter { $0.isUsable && !$0.isMenu && !desk.holds($0) } : []
+        let known = desk.holds(w) ? Set(Win.list(onscreenOnly: false).map(\.id)) : []
+        defer {
+            if !before.isEmpty { keepOrder(before, of: w.pid, front: front) }
+            if !known.isEmpty {
+                adopt(w.pid, known, s.name, for: 3)
+                guardFocus(w.pid, (front, user), for: 3) // a page that opens a window brings its browser to the front
+            }
+        }
         if front != w.pid { injector.setActive(true, w) }
         // A click outside the window gives it key focus; otherwise the real click would be spent on that.
         // Well outside, because two of these near an edge or corner count as a double-click and resize the window.
@@ -386,7 +602,7 @@ final class Engine {
             if !menus(w.pid).isEmpty { usleep(300_000) } // a menu ignores clicks right after it opens
             if front == w.pid, let user, menus(w.pid).isEmpty { // the user is in another window of this app: hand the keyboard back
                 locked { s.unsettled = nil }
-                restore(above, over: w)
+                if !desk.holds(w) { restore(above, over: w) }
                 AXUIElementPerformAction(user, kAXRaiseAction as CFString)
                 AXUIElementSetAttributeValue(user, kAXMainAttribute as CFString, kCFBooleanTrue)
             } else { settle(s) }
@@ -437,6 +653,7 @@ final class Engine {
         let above = locked { s.unsettled = nil; return s.above }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         if front != w.pid { injector.setActive(false, w) }
+        if desk.holds(w), front != w.pid { return } // nothing of the user's was in the way
         let user = front.flatMap(AX.focusedWindow), userID = user.flatMap(AX.id)
         restore(above, over: w)
         guard let user, let userID, userID != w.id else { return }
@@ -459,6 +676,33 @@ final class Engine {
         guard let a = order.firstIndex(of: w.id) else { return }
         for v in above.reversed() where (order.firstIndex(of: v.id) ?? -1) > a {
             if let e = AX.window(v.pid, v.id) { AXUIElementPerformAction(e, kAXRaiseAction as CFString) }
+        }
+    }
+
+    /// An app whose window closes on the private screen brings its next one up, and that may be the user's, on top of
+    /// what they are doing. For a moment, puts everything that was above such a window back on top.
+    private func keepOrder(_ before: [Win], of pid: pid_t, front: pid_t?) {
+        let turn = gate(pid)
+        DispatchQueue.global().async {
+            let start = now()
+            func user(_ e: CGEventType) -> Bool { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: e) < now() - start }
+            repeat {
+                // From here on it is the user who chooses.
+                let f = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                if user(.leftMouseDown) || user(.flagsChanged) || f != front && f != pid { return }
+                let order = Win.list(onscreenOnly: true).map(\.id)
+                for (i, v) in before.enumerated() where v.pid == pid {
+                    guard let at = order.firstIndex(of: v.id) else { continue }
+                    guard let last = before[..<i].lastIndex(where: { u in u.bounds.intersects(v.bounds) && (order.firstIndex(of: u.id) ?? -1) > at }) else { continue }
+                    guard turn.try() else { break } // raising a window in the middle of a session's typing could divert it
+                    defer { turn.unlock() }
+                    for u in before[...last].reversed() {
+                        if let e = AX.window(u.pid, u.id) { AXUIElementPerformAction(e, kAXRaiseAction as CFString) }
+                    }
+                    break // the order is new, so look again
+                }
+                usleep(20_000)
+            } while now() - start < 1
         }
     }
 
@@ -804,7 +1048,8 @@ final class Engine {
                 s.gate.unlock()
             }
             // The delay hides the brief raise during a click.
-            if front[..<i].contains(where: { $0.isUsable && !$0.isMenu && $0.bounds.contains(g) }) { coveredAt[s.name] = now() }
+            let away = desk.holds(w)
+            if away || front[..<i].contains(where: { $0.isUsable && !$0.isMenu && $0.bounds.contains(g) }) { coveredAt[s.name] = now() }
             let hidden = now() - (coveredAt[s.name] ?? -10) < 1 && CGPreflightScreenCaptureAccess()
             guard hidden else { overlay.setVisible(s.name, true); dropFeed(s); continue }
             if let f = feeds[s.name], f.window != id || f.size != w.bounds.size || now() - (f.failedAt ?? .infinity) > 2 { f.stop(); feeds[s.name] = nil }
@@ -818,7 +1063,8 @@ final class Engine {
                 locked { s.live = f }
             }
             let f = feeds[s.name]!
-            overlay.setVisible(s.name, f.failedAt != nil) // no picture to show: better a pointer over the wrong window than none
+            // On the private screen the pointer itself is drawn too, for the viewer.
+            overlay.setVisible(s.name, away || f.failedAt != nil) // no picture to show: better a pointer over the wrong window than none
             overlay.setPip(s.name, window: f.failedAt == nil ? w.bounds : nil, image: f.image)
         }
         for name in feeds.keys where !ss.contains(where: { $0.name == name }) { feeds.removeValue(forKey: name)?.stop() }
@@ -849,9 +1095,9 @@ enum Permissions {
     static func openPane(_ p: String) { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(p)")!) }
     static func restart() {
         let p = Process(); p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "sleep 0.7; exec /usr/bin/open -g \"$0\"", Bundle.main.bundlePath]
+        p.arguments = ["-c", "sleep 2; exec /usr/bin/open -g \"$0\"", Bundle.main.bundlePath]
         try? p.run()
-        exit(0)
+        NSApp.terminate(nil) // returns the windows on the private screen first
     }
 }
 

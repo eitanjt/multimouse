@@ -7,6 +7,7 @@ public struct Request: Codable {
     public var window: Int?        // start
     public var app: String?        // start, windows
     public var screen: Bool?       // start
+    public var fresh: Bool?        // start: open a new window of the app
     public var color: String?      // start
     public var task: String?       // start, task: what the pointer is doing, shown next to it
     public var x: Double?

@@ -40,12 +40,15 @@ final class Server {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    private var engine: Engine!, server: Server!, item: NSStatusItem!
+    private var overlay: Overlay!, engine: Engine!, server: Server!, item: NSStatusItem!
     private var rows: [String: NSMenuItem] = [:], clock: Timer?
+    private let viewer = Viewer()
+    private var term: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         try? FileManager.default.createDirectory(at: Paths.support, withIntermediateDirectories: true)
-        engine = Engine(overlay: Overlay())
+        overlay = Overlay()
+        engine = Engine(overlay: overlay)
         server = Server(engine: engine)
         do { try server.start() } catch {
             FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1)
@@ -58,7 +61,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let n = self.engine.all.count
             self.item.button?.title = n > 0 ? " \(n)" : ""
         }
+        engine.desk.onChange = { [weak self] in
+            guard let self else { return }
+            self.overlay.hide(self.engine.desk.id)
+            if Overlay.hidden == nil { self.viewer.close() }
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [engine] _ in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1) { engine!.desk.displaysChanged() }
+        }
+        signal(SIGTERM, SIG_IGN) // the installer stops the app this way; the windows on the private screen still go back
+        term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term!.setEventHandler { NSApp.terminate(nil) }
+        term!.resume()
     }
+    func applicationWillTerminate(_ n: Notification) { engine.closeDesk(quitting: true) }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems(); rows = [:]
@@ -79,6 +95,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !CGPreflightScreenCaptureAccess() { add(menu, "Grant Screen Recording…", #selector(openSR)) }
         add(menu, engine.paused ? "Resume All Sessions" : "Pause All Sessions", #selector(togglePause))
         if ss.count > 1 { add(menu, "End All Sessions", #selector(endAll)) }
+        menu.addItem(.separator())
+        if engine.desk.isOpen {
+            add(menu, "Show Private Screen", #selector(showDesk))
+            add(menu, "Close Private Screen", #selector(closeDesk))
+        }
+        add(menu, "Work on a Private Screen", #selector(toggleDesk))
+        menu.items.last!.state = Desk.wanted ? .on : .off
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit MultiMouse", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     }
     private func title(_ s: SessionInfo) -> NSAttributedString {
@@ -101,6 +125,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func endAll() { engine.all.forEach { engine.kill($0.name) } }
     private func add(_ m: NSMenu, _ t: String, _ s: Selector) { let i = NSMenuItem(title: t, action: s, keyEquivalent: ""); i.target = self; m.addItem(i) }
     @objc private func togglePause() { engine.paused.toggle() }
+    @objc private func showDesk() { if let id = engine.desk.id { viewer.show(id) } }
+    @objc private func closeDesk() { DispatchQueue.global().async { [engine] in engine!.closeDesk() } }
+    @objc private func toggleDesk() { Desk.wanted.toggle() }
     @objc private func openAX() { Permissions.askAccessibility() }
     @objc private func openSR() { Permissions.askScreenRecording() }
 }

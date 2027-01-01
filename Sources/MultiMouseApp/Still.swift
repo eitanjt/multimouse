@@ -9,16 +9,17 @@ enum Still {
     private static let turn = NSLock()          // a picture taken during another one's turn would show what that one hides
 
     /// Runs `f` behind a picture of what is now on screen around `w`. Without the permission to capture, it just runs.
-    static func over(_ w: Win, _ f: () throws -> Void) rethrows {
+    static func over(_ w: Win, _ f: () throws -> Void) rethrows { try over(w.bounds.insetBy(dx: -shadow, dy: -shadow), f) }
+    static func over<T>(_ r: CGRect, _ f: () throws -> T) rethrows -> T {
         turn.lock(); defer { turn.unlock() }
-        let panels = CGPreflightScreenCaptureAccess() ? show(around: w.bounds.insetBy(dx: -shadow, dy: -shadow)) : []
+        let panels = CGPreflightScreenCaptureAccess() ? show(around: r) : []
         defer {
             if !panels.isEmpty {
                 usleep(40_000) // the windows below are back in place, but may not be on the screen yet
                 DispatchQueue.main.async { panels.forEach { $0.orderOut(nil) } }
             }
         }
-        try f()
+        return try f()
     }
 
     private static func show(around r: CGRect) -> [NSPanel] {

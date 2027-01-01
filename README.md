@@ -5,7 +5,7 @@
 <p align="center"><img src="assets/hero.png" width="820" alt="Two named pointers, claude and helper, working in windows behind yours while your own cursor stays normal"></p>
 
 - **You are never interrupted.** Your cursor, keyboard and front window stay yours.
-- **It works behind your windows.** A covered window still gets every click, and a small picture-in-picture view in the corner follows the pointer so you can watch.
+- **It works on a screen of its own, never on yours.** Agents use a private screen that only exists in software, with your apps and logins. A small picture-in-picture view in the corner follows the pointer so you can watch.
 - **You always know who is doing what.** Each pointer shows a name, a color and its task.
 - **Several at once.** Different agents can work in different windows at the same time.
 - **You can stop it any time** from the menu bar icon.
@@ -17,6 +17,9 @@ Open [Claude Code](https://claude.com/claude-code) and paste this:
 ```
 Set up https://github.com/eitanjt/multimouse for me. Follow "Setup steps for Claude" in its README.
 ```
+
+> [!NOTE]
+> The private screen is new in 0.3.0. The installer still gives the last published release, 0.1.0, until 0.3.0 is released. To get it now, [build it yourself](#build-it-yourself).
 
 Claude installs everything. You only switch on two permissions when System Settings opens:
 
@@ -91,21 +94,37 @@ multimouse end bot
 
 [Every command, option and error message](plugins/multimouse/skills/multimouse/reference.md)
 
-## Two kinds of session
-
-- **Window** (`--app` or `--window`): stays in one window and leaves your focus alone. Use this one.
-- **Screen** (`--screen`): acts on whatever is on top, like a real cursor. It activates windows, so it takes your focus.
-
 A click sends out a circle, a double click a bigger one, and a right click square outlines. The menu bar icon lists every session with its last action, and lets you end one or pause them all.
+
+## The private screen
+
+Agents always work here. If a window cannot go to the private screen, MultiMouse refuses and says why, instead of using your screen.
+
+| When an agent starts in | It gets |
+|---|---|
+| a browser | a new window with your logins; yours stay where they are |
+| an app that is not running | the app, opened on the private screen |
+| any other app | the app's window, which returns to its place at the end. Not the one you are using right now |
+
+The private screen opens with the first session and stays until you close it or quit MultiMouse. The menu bar icon has:
+
+- **Show Private Screen**: a live view of everything on it, only for looking.
+- **Close Private Screen**: ends the sessions there and brings the windows to your screen.
+- **Work on a Private Screen**: on by default, and there is no command for agents to turn it off. Without it, agents work behind the windows on your own screen, and may use `--screen` to act on whatever is on top, which takes your focus.
 
 ## Good to know
 
+- **The private screen is not a sandbox.** What runs there can use your files, logins and clipboard, as on your own screen.
+- macOS lets apps open windows only on your screen first. MultiMouse hides that behind a still picture of your screen, which stands still for up to half a second. The app's name may flash in the menu bar, and it waits until you stop typing.
+- While your Mac is locked, macOS moves no windows. They go to the private screen once you unlock it.
+- Your screen may blink when the private screen opens or closes. If macOS moves your windows then, MultiMouse puts them back.
+- If you switch to an app whose only window is on the private screen, you will not see it. Close the private screen to get it back.
 - **Security:** any program running under your account can use MultiMouse to click and type. Quit it from the menu bar when you do not need it.
 - **Privacy:** MultiMouse runs on your Mac, has no account and collects nothing. Pictures it takes go to the agent that asked for them, so whatever that agent sends to its AI service is up to that agent.
 - This is an early version. It has only been tested on macOS 27 with Apple silicon.
 - The app is not notarized by Apple. The installer above works, but macOS blocks the zip if you download it in a browser.
 - It uses private macOS calls, so a macOS update may break it.
-- A window stays behind yours when it is clicked. A few apps still bring themselves up, up to just behind the window you are using: macOS does it when its Writing Tools button appears beside selected text, and iPhone Mirroring may do it on a tap.
+- Without the private screen, a window stays behind yours when it is clicked. A few apps still bring themselves up, up to just behind the window you are using: macOS does it when its Writing Tools button appears beside selected text, and iPhone Mirroring may do it on a tap.
 - To keep a window behind, clicks carry an unusual click count. A web page that reads the count (`event.detail`) sees 257 for a plain click.
 - If you work in another window of the same app, some of your typing can land in the session's window.
 - Some apps, such as Chrome, pause while fully covered. MultiMouse wakes them behind a still picture of your screen, so that part of the screen stands still for a fraction of a second.

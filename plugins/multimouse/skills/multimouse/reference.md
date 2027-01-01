@@ -9,14 +9,22 @@
 | `status` | shows the two permissions; exits 1 if one is off |
 | `setup` | opens the permission panes and waits until both are on |
 | `windows [<app>]` | window id, app, size, title. Marks windows on another Space or minimized |
-| `start <name> --app <app>` | session in that app's front window |
+| `start <name> --app <app>` | session in that app's front window, moved to the private screen. In a browser: in a new window there. Opens the app there if it is not running |
 | `start <name> --window <id>` | session in exactly that window |
-| `start <name> --screen` | session on the whole main display. Acts on whatever is on top and takes the user's focus |
+| `start <name> --screen` | session on the whole main display. Acts on whatever is on top and takes the user's focus. Refused unless the user turned off **Work on a Private Screen** |
+| `  --new` | open a new window of the app, as cmd+N does, and work in that. In some apps cmd+N makes a new note or message |
 | `  --for '<task>'` | text under your name, one line, cut at 48 characters |
 | `  --color '#RRGGBB'` | pointer color. Otherwise one is picked and remembered for the name |
 | `task <name> '<task>'` | changes that text |
 | `sessions` | all sessions, their task, last action and when |
 | `end <name>` | removes the pointer. Forgotten sessions end after 30 minutes |
+
+**The private screen** is a display that exists only in software. Windows there are never covered, so nothing on the user's screens moves or flashes. The user can watch it from the menu bar icon, close it, or turn it off. A window that cannot go there is refused, and `start` says why.
+
+- Windows that open from yours, such as a pop-up, go there too. Find them with `windows <app>`.
+- While the Mac is locked nothing can move. The session starts anyway, and its window moves once the Mac is unlocked.
+- A window that was moved returns to its place on `end`. One that was opened for you stays there, and a later `start` with the same name and app uses it again.
+- It is not a sandbox: files, logins and the clipboard are the user's.
 
 Starting a name that is already in use replaces that session. Run `sessions` first if another agent might use it.
 
@@ -94,12 +102,15 @@ First check that `--at` is inside the part that scrolls and that you are not alr
 | `has a menu open that this session did not open` | someone else is using that app; wait and retry |
 | `a button is already down` | send `up` first |
 | `the user is typing` | wait and retry |
+| `the user is in this very window` | use `--new` if a new window will do, otherwise ask the user to switch away |
+| `the window is full screen` or `minimized` | ask the user to change that |
+| `agents only work on the private screen` | use `--app` or `--window` |
 | `the user ended session` or `paused by the user` | stop and ask the user |
 | `needs Accessibility` or `Screen Recording permission` | `multimouse setup` |
 
 ## Limits
 
-- It cannot use the Dock, the system menu bar, drag between two apps, or use `--screen` on a second display. Use keyboard shortcuts in place of the menu bar, and `open -a <App>` to launch an app.
+- It cannot use the Dock, the system menu bar, drag between two apps, or use `--screen` on a second display. Use keyboard shortcuts in place of the menu bar, and `start --app <App>` to launch an app.
 - A clicked window stays behind the user's. A few apps may still come up to just behind the window in use, such as iPhone Mirroring.
 - While a button is held with `down`, or a menu is open, a fully covered browser is not woken, so its page may look older than it is.
 - If the user works in another window of the same app, some of their typing can land in yours.

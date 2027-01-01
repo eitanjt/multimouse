@@ -69,6 +69,12 @@ final class Overlay: NSObject {
     private var pips: [String] = []          // names, from the corner up
     private var link: CADisplayLink?
     private let tailLife = 0.4
+    /// The private screen, where the user cannot see anything.
+    private(set) static var hidden: CGDirectDisplayID?
+    func hide(_ id: CGDirectDisplayID?) { Self.hidden = id; arrange() }
+    static var userScreens: [NSScreen] {
+        NSScreen.screens.filter { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value != hidden || hidden == nil }
+    }
 
     override init() {
         super.init()
@@ -146,7 +152,8 @@ final class Overlay: NSObject {
         setPip(name, window: pip.window, image: image)
     }
 
-    /// Stacks the small windows from the bottom right corner up, then in columns to the left, each on its window's display.
+    /// Stacks the small windows from the bottom right corner up, then in columns to the left, each on its window's display,
+    /// or on the main one if that is the private screen.
     private func arrange() {
         var used: [NSScreen: Int] = [:]
         let h = NSScreen.screens.first?.frame.height ?? 0
@@ -154,7 +161,8 @@ final class Overlay: NSObject {
             guard let pip = models[name]?.pip, pip.ready else { continue }
             let w = pip.window, box = CGRect(x: w.minX, y: h - w.maxY, width: w.width, height: w.height)
             func shared(_ s: NSScreen) -> CGFloat { let r = s.frame.intersection(box); return r.isNull ? 0 : r.width * r.height }
-            guard let screen = NSScreen.screens.max(by: { shared($0) < shared($1) }) else { continue }
+            let mine = Self.userScreens
+            guard let screen = mine.filter({ shared($0) > 0 }).max(by: { shared($0) < shared($1) }) ?? mine.first else { continue }
             let area = screen.visibleFrame.insetBy(dx: Pip.gap, dy: Pip.gap), i = used[screen, default: 0]
             let rows = max(1, Int((area.height + Pip.gap) / (Pip.size.height + Pip.gap)))
             used[screen] = i + 1
