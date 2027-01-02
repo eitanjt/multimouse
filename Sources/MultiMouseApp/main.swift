@@ -96,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add(menu, engine.paused ? "Resume All Sessions" : "Pause All Sessions", #selector(togglePause))
         if ss.count > 1 { add(menu, "End All Sessions", #selector(endAll)) }
         menu.addItem(.separator())
+        add(menu, Pip.wanted ? "Hide Picture in Picture" : "Show Picture in Picture", #selector(togglePip))
         if engine.desk.isOpen {
             add(menu, "Show Private Screen", #selector(showDesk))
             add(menu, "Close Private Screen", #selector(closeDesk))
@@ -125,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func endAll() { engine.all.forEach { engine.kill($0.name) } }
     private func add(_ m: NSMenu, _ t: String, _ s: Selector) { let i = NSMenuItem(title: t, action: s, keyEquivalent: ""); i.target = self; m.addItem(i) }
     @objc private func togglePause() { engine.paused.toggle() }
+    @objc private func togglePip() { Pip.wanted.toggle() }
     @objc private func showDesk() { if let id = engine.desk.id { viewer.show(id) } }
     @objc private func closeDesk() { DispatchQueue.global().async { [engine] in engine!.closeDesk() } }
     @objc private func toggleDesk() { Desk.wanted.toggle() }

@@ -1063,9 +1063,11 @@ final class Engine {
                 locked { s.live = f }
             }
             let f = feeds[s.name]!
+            // The user may have hidden the small windows. The picture is still taken, as scrolling a covered window goes by it.
+            let shown = Pip.wanted
             // On the private screen the pointer itself is drawn too, for the viewer.
-            overlay.setVisible(s.name, away || f.failedAt != nil) // no picture to show: better a pointer over the wrong window than none
-            overlay.setPip(s.name, window: f.failedAt == nil ? w.bounds : nil, image: f.image)
+            overlay.setVisible(s.name, away || (shown && f.failedAt != nil)) // no picture to show: better a pointer over the wrong window than none
+            overlay.setPip(s.name, window: shown && f.failedAt == nil ? w.bounds : nil, image: f.image)
         }
         for name in feeds.keys where !ss.contains(where: { $0.name == name }) { feeds.removeValue(forKey: name)?.stop() }
     }

@@ -1,6 +1,6 @@
 {
   "name": "multimouse",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Gives Claude its own mouse pointer on your Mac, working in the background while you keep yours",
   "author": { "name": "eitanjt" },
   "homepage": "https://github.com/eitanjt/multimouse",

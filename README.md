@@ -105,6 +105,7 @@ Agents always work here. If a window cannot go to the private screen, MultiMouse
 
 The private screen opens with the first session and stays until you close it or quit MultiMouse. The menu bar icon has:
 
+- **Hide Picture in Picture**: takes the small view in the corner away until you choose **Show Picture in Picture**. Agents work the same either way, and your choice is kept when MultiMouse restarts.
 - **Show Private Screen**: a live view of everything on it, only for looking.
 - **Close Private Screen**: ends the sessions there and brings the windows to your screen.
 - **Work on a Private Screen**: on by default, and there is no command for agents to turn it off. Without it, agents work behind the windows on your own screen, and may use `--screen` to act on whatever is on top, which takes your focus.
@@ -125,7 +126,7 @@ The private screen opens with the first session and stays until you close it or 
 - To keep a window behind, clicks carry an unusual click count. A web page that reads the count (`event.detail`) sees 257 for a plain click.
 - If you work in another window of the same app, some of your typing can land in the session's window.
 - Some apps, such as Chrome, pause while fully covered. MultiMouse wakes them behind a still picture of your screen, so that part of the screen stands still for a fraction of a second.
-- While the corner view is open, macOS shows its screen recording indicator.
+- While an agent works where you cannot see it, macOS shows its screen recording indicator, also when the corner view is hidden.
 - Not supported: the Dock, the system menu bar, dragging between apps, and `--screen` on a second display.
 
 ## Update or remove

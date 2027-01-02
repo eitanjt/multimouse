@@ -7,6 +7,11 @@ final class Pip {
     static let zoom: CGFloat = 0.75          // text stays readable, with some room around the pointer
     private static let margin: CGFloat = 30  // room for the shadow
     static var backing: CGFloat { NSScreen.screens.map(\.backingScaleFactor).max() ?? 2 }
+    /// Whether these windows appear at all. The user decides this in the menu.
+    static var wanted: Bool {
+        get { UserDefaults.standard.object(forKey: "pip") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "pip") }
+    }
 
     let panel: NSPanel
     var window: CGRect                       // the followed window, in screen points

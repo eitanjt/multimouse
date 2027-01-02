@@ -23,7 +23,7 @@ Run `multimouse status`. If a permission is off, tell the user System Settings i
 3. **Act**, with as many steps in one call as you can be sure of, ending with a look:
    `multimouse do claude 'click Search' 'type budget' 'key return' 'wait 500' look`
 4. **Check** the new look before you continue or say it worked.
-5. **End** as soon as you are done: `multimouse end claude`. Until then its window is away from its place, and a small view of it stays in the corner of the user's screen.
+5. **End** as soon as you are done: `multimouse end claude`. Until then its window is away from its place, and a small view of it stays in the corner of the user's screen unless they hid it.
 
 ## Pick the action
 
